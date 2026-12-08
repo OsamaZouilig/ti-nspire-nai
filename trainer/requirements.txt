@@ -1,0 +1,5 @@
+# Install CUDA-enabled PyTorch first (matching your NVIDIA driver):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu130
+numpy>=1.26.0
+tokenizers>=0.20.0
+tqdm>=4.66.0

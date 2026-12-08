@@ -27,16 +27,24 @@
 #include <ctype.h>
 #include <nspireio/nspireio.h>
 
-#define MODEL_PATH      "/documents/nspire-llm/model_q8.bin.tns"
-#define TOKENIZER_PATH  "/documents/nspire-llm/tokenizer.bin.tns"
+#define EN_MODEL_PATH      "/documents/nspire-llm/en/model_q8.bin.tns"
+#define EN_TOKENIZER_PATH  "/documents/nspire-llm/en/tokenizer.bin.tns"
+#define FR_MODEL_PATH      "/documents/nspire-llm/fr/model_q8.bin.tns"
+#define FR_TOKENIZER_PATH  "/documents/nspire-llm/fr/tokenizer.bin.tns"
+#define LEGACY_MODEL_PATH      "/documents/nspire-llm/model_q8.bin.tns"
+#define LEGACY_TOKENIZER_PATH  "/documents/nspire-llm/tokenizer.bin.tns"
 
 #define Q8_MAGIC        0x3851534E /* "NSQ8" */
 #define Q8_VERSION      1
 #define Q8_GROUP_SIZE   32
 
 #define MAX_SEQ_LEN     256
-#define MAX_GEN_TOKENS  64
-#define TEST_PROMPT     "Once upon a time"
+#define MAX_GEN_TOKENS  96
+#define DEMO_PROMPT_EN \
+    "Q: A 12V source feeds a 470 ohm and 1000 ohm resistor in series. Find the current.\nA:"
+#define DEMO_PROMPT_FR \
+    "Q: Une source de 12V alimente deux resistances de 470 ohm et 1000 ohm en serie. Calcule le courant.\nA:"
+#define DEMO_PROMPT_LEGACY "Once upon a time"
 
 #define CALC_MAX_EXPR   64
 #define CALC_OPEN_TAG   "<calc>"
@@ -188,6 +196,7 @@ static void free_model(Model *m) {
     if (!m->cfg.shared_weights) {
         free_q8_tensor(&m->wcls_own);
     }
+    memset(m, 0, sizeof(*m));
 }
 
 static int load_model(const char *path, Model *m) {
@@ -1310,11 +1319,161 @@ static void exit_pause(nio_console *console) {
     nio_free(console);
 }
 
+typedef enum {
+    LANG_EN = 0,
+    LANG_FR = 1,
+    LANG_LEGACY = 2
+} LangPack;
+
+static int file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
+static void get_lang_paths(LangPack lang, const char **model_path, const char **tok_path) {
+    if (lang == LANG_EN) {
+        *model_path = EN_MODEL_PATH;
+        *tok_path = EN_TOKENIZER_PATH;
+    } else if (lang == LANG_FR) {
+        *model_path = FR_MODEL_PATH;
+        *tok_path = FR_TOKENIZER_PATH;
+    } else {
+        *model_path = LEGACY_MODEL_PATH;
+        *tok_path = LEGACY_TOKENIZER_PATH;
+    }
+}
+
+static const char *lang_code(LangPack lang) {
+    if (lang == LANG_EN) return "EN";
+    if (lang == LANG_FR) return "FR";
+    return "LEGACY";
+}
+
+static const char *lang_demo_prompt(LangPack lang) {
+    if (lang == LANG_EN) return DEMO_PROMPT_EN;
+    if (lang == LANG_FR) return DEMO_PROMPT_FR;
+    return DEMO_PROMPT_LEGACY;
+}
+
+static int lang_pack_available(LangPack lang) {
+    const char *mpath = NULL;
+    const char *tpath = NULL;
+    get_lang_paths(lang, &mpath, &tpath);
+    return file_exists(mpath) && file_exists(tpath);
+}
+
+static int load_language_pack(LangPack lang, Model *m, RunState *s,
+                              Tokenizer *tok, nio_console *csl) {
+    const char *mpath = NULL;
+    const char *tpath = NULL;
+    get_lang_paths(lang, &mpath, &tpath);
+
+    nio_printf("Loading [%s] %s...\n", lang_code(lang), mpath);
+    nio_fflush(csl);
+    if (!load_model(mpath, m)) {
+        nio_printf("ERROR: Failed to load %s!\n", mpath);
+        nio_fflush(csl);
+        return 0;
+    }
+    nio_printf("Model: dim=%ld L=%ld H=%ld V=%ld seq=%ld\n",
+               (long)m->cfg.dim, (long)m->cfg.n_layers,
+               (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
+               (long)m->cfg.seq_len);
+
+    nio_printf("Loading [%s] %s...\n", lang_code(lang), tpath);
+    nio_fflush(csl);
+    if (!load_tokenizer(tpath, tok, m->cfg.vocab_size)) {
+        nio_printf("ERROR: Failed to load %s!\n", tpath);
+        nio_fflush(csl);
+        free_model(m);
+        return 0;
+    }
+
+    if (!alloc_run_state(s, &m->cfg)) {
+        nio_printf("ERROR: Out of memory allocating RunState!\n");
+        nio_fflush(csl);
+        free_tokenizer(tok);
+        free_model(m);
+        return 0;
+    }
+    return 1;
+}
+
+static int select_startup_language(nio_console *csl, LangPack *out_lang) {
+    int has_en = lang_pack_available(LANG_EN);
+    int has_fr = lang_pack_available(LANG_FR);
+    int has_legacy = lang_pack_available(LANG_LEGACY);
+
+    if (has_en && has_fr) {
+        char choice_buf[32];
+        for (;;) {
+            wait_no_key_pressed();
+            nio_printf("Select language: [1] English  [2] Francais: ");
+            nio_fflush(csl);
+            if (!nio_fgets(choice_buf, (int)sizeof(choice_buf), csl)) {
+                nio_printf("\n");
+                continue;
+            }
+            char *c = trim_whitespace(choice_buf);
+            if (c[0] == '\0' || strcmp(c, "1") == 0 ||
+                strcmp(c, "en") == 0 || strcmp(c, "EN") == 0) {
+                *out_lang = LANG_EN;
+                return 1;
+            }
+            if (strcmp(c, "2") == 0 ||
+                strcmp(c, "fr") == 0 || strcmp(c, "FR") == 0) {
+                *out_lang = LANG_FR;
+                return 1;
+            }
+            if (strcmp(c, "/quit") == 0 || strcmp(c, "/exit") == 0) {
+                return 0;
+            }
+            nio_printf("Invalid choice. Enter 1 (en) or 2 (fr).\n");
+        }
+    } else if (has_en) {
+        *out_lang = LANG_EN;
+        return 1;
+    } else if (has_fr) {
+        *out_lang = LANG_FR;
+        return 1;
+    } else if (has_legacy) {
+        *out_lang = LANG_LEGACY;
+        return 1;
+    }
+
+    nio_printf("ERROR: No model pack found!\n");
+    nio_printf("Expected /documents/nspire-llm/en/ and/or fr/\n");
+    nio_printf("(with model_q8.bin.tns and tokenizer.bin.tns)\n");
+    nio_fflush(csl);
+    return 0;
+}
+
+static void format_stem_prompt(LangPack lang, const char *input, char *out, size_t cap) {
+    if (lang == LANG_LEGACY) {
+        snprintf(out, cap, "%s", input);
+        return;
+    }
+    if ((input[0] == 'Q' || input[0] == 'q') && input[1] == ':') {
+        snprintf(out, cap, "%s\nA:", input);
+    } else {
+        snprintf(out, cap, "Q: %s\nA:", input);
+    }
+}
+
 int main(void) {
     nio_console console;
     Model model;
     RunState state;
     Tokenizer tok;
+    LangPack active_lang = LANG_EN;
+
+    memset(&model, 0, sizeof(model));
+    memset(&state, 0, sizeof(state));
+    memset(&tok, 0, sizeof(tok));
 
     if (!nio_init(&console, NIO_MAX_COLS, NIO_MAX_ROWS, 0, 0,
                   NIO_COLOR_BLACK, NIO_COLOR_WHITE, true)) {
@@ -1322,44 +1481,32 @@ int main(void) {
     }
     nio_set_default(&console);
 
-    nio_printf("Step 4: Interactive Q8_0 LLM + <calc>\n");
-    nio_printf("=====================================\n");
+    nio_printf("Step 5: Dual-Lang Q8_0 STEM LLM + <calc>\n");
+    nio_printf("=========================================\n");
 
-    nio_printf("Loading %s...\n", MODEL_PATH);
-    if (!load_model(MODEL_PATH, &model)) {
-        nio_printf("ERROR: Failed to load model_q8.bin.tns!\n");
-        exit_pause(&console);
-        return 1;
-    }
-    nio_printf("Model: dim=%ld L=%ld H=%ld V=%ld seq=%ld\n",
-               (long)model.cfg.dim, (long)model.cfg.n_layers,
-               (long)model.cfg.n_heads, (long)model.cfg.vocab_size,
-               (long)model.cfg.seq_len);
-
-    nio_printf("Loading %s...\n", TOKENIZER_PATH);
-    if (!load_tokenizer(TOKENIZER_PATH, &tok, model.cfg.vocab_size)) {
-        nio_printf("ERROR: Failed to load tokenizer.bin.tns!\n");
-        free_model(&model);
+    if (!select_startup_language(&console, &active_lang)) {
         exit_pause(&console);
         return 1;
     }
 
-    if (!alloc_run_state(&state, &model.cfg)) {
-        nio_printf("ERROR: Out of memory allocating RunState!\n");
-        free_tokenizer(&tok);
-        free_model(&model);
+    if (!load_language_pack(active_lang, &model, &state, &tok, &console)) {
         exit_pause(&console);
         return 1;
     }
 
-    nio_printf("Ready! Commands: /demo, /calc <expr>, /quit\n");
+    nio_printf("Ready! Commands: /lang <en|fr>, /demo, /calc <expr>, /quit\n");
     nio_printf("(Hold ESC during generation to stop early)\n");
     nio_fflush(&console);
 
     char prompt_buf[192];
+    char formatted_prompt[208];
     for (;;) {
         wait_no_key_pressed();
-        nio_printf("\n> ");
+        if (active_lang == LANG_LEGACY) {
+            nio_printf("\n> ");
+        } else {
+            nio_printf("\n[%s]> ", lang_code(active_lang));
+        }
         nio_fflush(&console);
 
         if (!nio_fgets(prompt_buf, (int)sizeof(prompt_buf), &console)) {
@@ -1374,8 +1521,52 @@ int main(void) {
 
         if (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0) {
             break;
+        } else if (strncmp(cmd, "/lang", 5) == 0 &&
+                   (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
+            char *arg = trim_whitespace(cmd + 5);
+            LangPack target;
+            if (strcmp(arg, "en") == 0 || strcmp(arg, "EN") == 0) {
+                target = LANG_EN;
+            } else if (strcmp(arg, "fr") == 0 || strcmp(arg, "FR") == 0) {
+                target = LANG_FR;
+            } else {
+                nio_printf("Usage: /lang <en|fr> (current: %s)\n", lang_code(active_lang));
+                nio_fflush(&console);
+                continue;
+            }
+
+            if (target == active_lang) {
+                nio_printf("Already using %s.\n", lang_code(active_lang));
+                nio_fflush(&console);
+                continue;
+            }
+
+            if (!lang_pack_available(target)) {
+                nio_printf("ERROR: %s pack missing under /documents/nspire-llm/%s/\n",
+                           lang_code(target), (target == LANG_EN) ? "en" : "fr");
+                nio_fflush(&console);
+                continue;
+            }
+
+            /* Free current model & RunState first to stay within 24 MB heap limit. */
+            free_run_state(&state);
+            free_tokenizer(&tok);
+            free_model(&model);
+
+            if (load_language_pack(target, &model, &state, &tok, &console)) {
+                active_lang = target;
+                nio_printf("Switched to %s.\n", lang_code(active_lang));
+                nio_fflush(&console);
+            } else {
+                nio_printf("Failed to switch; restoring %s...\n", lang_code(active_lang));
+                if (!load_language_pack(active_lang, &model, &state, &tok, &console)) {
+                    nio_printf("ERROR: Could not restore %s!\n", lang_code(active_lang));
+                    exit_pause(&console);
+                    return 1;
+                }
+            }
         } else if (strcmp(cmd, "/demo") == 0) {
-            run_generation(&model, &state, &tok, &console, TEST_PROMPT);
+            run_generation(&model, &state, &tok, &console, lang_demo_prompt(active_lang));
         } else if (strncmp(cmd, "/calc", 5) == 0 &&
                    (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
             char *expr = trim_whitespace(cmd + 5);
@@ -1386,7 +1577,8 @@ int main(void) {
                 run_calc_command(&model, &state, &tok, &console, expr);
             }
         } else {
-            run_generation(&model, &state, &tok, &console, cmd);
+            format_stem_prompt(active_lang, cmd, formatted_prompt, sizeof(formatted_prompt));
+            run_generation(&model, &state, &tok, &console, formatted_prompt);
         }
     }
 

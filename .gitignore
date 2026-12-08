@@ -6,5 +6,7 @@
 *.pt
 *.pth
 stem_train.txt
+trainer/data/
+*.npz
 __pycache__/
 .venv/
