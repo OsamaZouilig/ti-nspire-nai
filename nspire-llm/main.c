@@ -49,6 +49,8 @@
 #define CALC_MAX_EXPR   64
 #define CALC_OPEN_TAG   "<calc>"
 #define CALC_CLOSE_TAG  "</calc>"
+#define BOS_ID          1
+#define EOS_ID          2
 #define EOS_TOKEN_TEXT  "<|endoftext|>"
 
 /* SP804 Dual-Timer 1 (32,768 Hz crystal clock on CX & CX II) */
@@ -1079,10 +1081,15 @@ static int is_stop_token(const Tokenizer *tok, int token_id) {
     if (token_id <= 0 || token_id >= tok->vocab_size) {
         return 1;
     }
-    if (token_id == 1 || token_id == 2) {
+    if (token_id == BOS_ID || token_id == EOS_ID) {
         return 1;
     }
-    return strcmp(tok->vocab[token_id], EOS_TOKEN_TEXT) == 0;
+    return strstr(tok->vocab[token_id], EOS_TOKEN_TEXT) != NULL;
+}
+
+static int is_stop_piece(const char *piece) {
+    return strstr(piece, EOS_TOKEN_TEXT) != NULL ||
+           strstr(piece, "\nQ:") != NULL;
 }
 
 static int has_stop_sequence(const char *tail) {
@@ -1229,6 +1236,9 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
         }
 
         const char *piece = decode_token(tok, token, next);
+        if (is_stop_piece(piece)) {
+            break;
+        }
         gen_count++;
         token = next;
 
@@ -1266,6 +1276,9 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                     break;
                 }
                 const char *after_piece = decode_token(tok, token, after_calc);
+                if (is_stop_piece(after_piece)) {
+                    break;
+                }
                 gen_count++;
                 token = after_calc;
                 if (!handle_normal_piece(csl, after_piece, &calc_state, tail_buf,

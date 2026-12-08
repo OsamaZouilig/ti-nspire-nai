@@ -223,6 +223,13 @@ def gen_ohms_law(rng: random.Random, lang: str) -> Tuple[str, str]:
                 f"Sous {uv}, une resistance de {ur} laisse passer quel courant?",
                 f"Loi d'Ohm: U = {uv}, R = {ur}, trouve I.",
                 f"courant pour {ur} et {uv}",
+                f"{v} sur {r} ohm courant",
+                f"{v} sur {r} ohm intensite",
+                f"{v}V {r} ohm courant",
+                f"{v} avec {r} ohm donne intensite",
+                f"{v} dans {r} ohm trouve I",
+                f"U={v} R={r} trouve I",
+                f"R={r} U={v} courant",
             ])
             a = f"Loi d'Ohm: I = U / R = <calc>{v} / {r}</calc> A."
         else:
@@ -242,6 +249,13 @@ def gen_ohms_law(rng: random.Random, lang: str) -> Tuple[str, str]:
                 f"Ohm's law: V = {uv}, R = {ur}, find I.",
                 f"Determine I when voltage is {uv} and resistance is {ur}.",
                 f"current for {ur} and {uv}",
+                f"{v} across {r} ohm find current",
+                f"{v}V {r} ohm current",
+                f"{v} over {r} ohm current",
+                f"{v} on {r} ohm give current",
+                f"{v} with {r} ohm find I",
+                f"V={v} R={r} find I",
+                f"R={r} V={v} current",
             ])
             a = f"Ohm's law: I = V / R = <calc>{v} / {r}</calc> A."
         return _maybe_casual(rng, q, lang), a
