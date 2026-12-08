@@ -1,0 +1,10 @@
+*.o
+*.elf
+*.zehn
+*.tns
+*.bin
+*.pt
+*.pth
+stem_train.txt
+__pycache__/
+.venv/
