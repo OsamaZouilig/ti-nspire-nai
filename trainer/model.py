@@ -221,7 +221,10 @@ class LlamaModel(nn.Module):
 
     @torch.no_grad()
     def generate_greedy(
-        self, idx: torch.Tensor, max_new_tokens: int = 64, eos_token_id: int = 1
+        self,
+        idx: torch.Tensor,
+        max_new_tokens: int = 96,
+        eos_token_ids: Tuple[int, ...] = (1, 2),
     ) -> torch.Tensor:
         """Greedy argmax generation matching nspire-llm/main.c."""
         was_training = self.training
@@ -231,7 +234,7 @@ class LlamaModel(nn.Module):
                 break
             logits, _ = self(idx)
             next_tok = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
-            if next_tok.item() == eos_token_id:
+            if next_tok.item() in eos_token_ids:
                 break
             idx = torch.cat((idx, next_tok), dim=1)
         if was_training:

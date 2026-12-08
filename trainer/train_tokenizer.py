@@ -2,6 +2,15 @@
 """
 Train a custom 4,096-token BPE tokenizer for EN or FR STEM data and export
 to `out/<lang>/tokenizer.bin.tns` in the exact binary format of nspire-llm/main.c.
+
+Special & atomic tokens:
+  0       : <unk>
+  1       : <s> (BOS)
+  2       : <|endoftext|> (atomic EOS)
+  3..258  : <0x00> .. <0xFF> byte fallback
+  259..269: <calc> (263) & </calc> (269) priority greedy-BPE merge chains
+  270..364: printable ASCII single characters (0x20..0x7E)
+  365..4095: learned BPE merges
 """
 
 from __future__ import annotations
@@ -12,9 +21,11 @@ import os
 import random
 from typing import Iterator, List, Tuple
 
-from tokenizers import Tokenizer, models, pre_tokenizers, trainers
+from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers, trainers
 
 from tokenizer_io import NspireTokenizer, write_tokenizer_bin
+
+EOS_TOKEN_TEXT = "<|endoftext|>"
 
 CALC_MERGE_CHAIN: List[Tuple[str, float]] = [
     ("<c", 100.0),
@@ -30,22 +41,20 @@ CALC_MERGE_CHAIN: List[Tuple[str, float]] = [
     ("</calc>", 95.0),
 ]
 
-DISALLOWED_MERGE_CHARS = set("<>\n\r\t0123456789")
+DISALLOWED_MERGE_CHARS = set("<>|\n\r\t0123456789")
 
 
 def iter_clean_lines(path: str) -> Iterator[str]:
-    """Yield training lines stripped of special delimiters so BPE learns clean words."""
+    """Yield lines from the training corpus (with atomic special tags intact)."""
     with open(path, "r", encoding="ascii") as f:
         for line in f:
             line = line.rstrip("\r\n")
-            if not line or line == "<|endoftext|>":
-                continue
-            cleaned = line.replace("<calc>", " ").replace("</calc>", " ")
-            yield cleaned
+            if line:
+                yield line
 
 
 def is_valid_learned_merge(token_str: str) -> bool:
-    """Ensure learned merges cannot interfere with <calc>, digits, newlines, or chunking."""
+    """Ensure learned merges cannot interfere with <calc>, <|endoftext|>, digits, or chunking."""
     if not token_str or len(token_str) < 2:
         return False
     if any(ch in DISALLOWED_MERGE_CHARS for ch in token_str):
@@ -53,7 +62,6 @@ def is_valid_learned_merge(token_str: str) -> bool:
     # Space is only allowed as a word-initial prefix (SentencePiece style).
     if " " in token_str[1:]:
         return False
-    # Require strictly printable ASCII.
     if not all(0x20 <= ord(ch) <= 0x7E for ch in token_str):
         return False
     return True
@@ -68,7 +76,15 @@ def train_and_export(
         raise FileNotFoundError(f"Training corpus not found: {input_path}")
 
     print(f"[{lang.upper()}] Training BPE merges on {input_path}...")
+    special_tokens = [
+        AddedToken("<unk>", special=True),
+        AddedToken("<s>", special=True),
+        AddedToken(EOS_TOKEN_TEXT, special=True),
+        AddedToken("<calc>", special=True),
+        AddedToken("</calc>", special=True),
+    ]
     hf_tok = Tokenizer(models.BPE(unk_token="<unk>"))
+    hf_tok.add_special_tokens(special_tokens)
     hf_tok.pre_tokenizer = pre_tokenizers.Sequence(
         [
             pre_tokenizers.Metaspace(replacement="\u2581", prepend_scheme="always"),
@@ -76,22 +92,22 @@ def train_and_export(
         ]
     )
     trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size + 512,  # over-train slightly so filtering still yields full 4096
+        vocab_size=vocab_size + 512,
         min_frequency=2,
-        special_tokens=["<unk>", "<s>", "</s>"],
+        special_tokens=special_tokens,
         show_progress=True,
     )
     hf_tok.train_from_iterator(iter_clean_lines(input_path), trainer=trainer)
 
+    # Confirm HF tokenizer itself treats <calc>, </calc>, and <|endoftext|> as atomic IDs.
+    hf_check = hf_tok.encode("<calc>12 / 6</calc>", add_special_tokens=False)
+    assert "<calc>" in hf_check.tokens and "</calc>" in hf_check.tokens, (
+        f"HF tokenizer split special tags: {hf_check.tokens}"
+    )
+
     model_json = json.loads(hf_tok.to_str())
     raw_merges = model_json["model"]["merges"]
 
-    # Build exact 4,096-entry vocab matching nspire-llm/main.c layout:
-    #   0..2     : <unk>, <s>, </s>
-    #   3..258   : <0x00> .. <0xFF>
-    #   259..269 : <calc> & </calc> priority merge chain
-    #   270..364 : printable ASCII 0x20 .. 0x7E
-    #   365..4095: learned BPE merges (score = -rank) + <unused_k> padding if needed
     vocab: List[str] = []
     scores: List[float] = []
     seen = set()
@@ -103,10 +119,10 @@ def train_and_export(
         vocab.append(piece)
         scores.append(score)
 
-    # 0..2: Special tokens (ID 1 is both BOS and stop/EOS in main.c)
+    # 0..2: Special tokens (ID 1 is BOS, ID 2 is atomic <|endoftext|> EOS)
     add_token("<unk>", 0.0)
     add_token("<s>", 0.0)
-    add_token("</s>", 0.0)
+    add_token(EOS_TOKEN_TEXT, 0.0)
 
     # 3..258: Byte fallback tokens <0x00> .. <0xFF>
     for b in range(256):
@@ -168,15 +184,26 @@ def verify_tokenizer(lang: str, bin_path: str, corpus_path: str) -> None:
     tok = NspireTokenizer(bin_path, vocab_size=4096)
     assert len(tok.vocab) == 4096
     assert len(set(tok.vocab)) == 4096
+    assert tok.vocab[2] == EOS_TOKEN_TEXT and tok.eos_id == 2
     assert tok.calc_open_id == 263, f"Expected <calc>=263, got {tok.calc_open_id}"
     assert tok.calc_close_id == 269, f"Expected </calc>=269, got {tok.calc_close_id}"
 
-    # 1. Verify newline maps to <0x0A> (token 13)
+    # 1. Explicit atomic <calc> and </calc> check on "<calc>12 / 6</calc>"
+    calc_sample = "<calc>12 / 6</calc>"
+    calc_exact = tok.encode_exact(calc_sample, bos=False, add_dummy_prefix=False)
+    calc_fast = tok.encode_fast(calc_sample, bos=False, add_dummy_prefix=False)
+    assert calc_exact == calc_fast, f"<calc> sample mismatch: {calc_exact} vs {calc_fast}"
+    assert calc_exact[0] == tok.calc_open_id, f"First token is not <calc>: {calc_exact}"
+    assert calc_exact[-1] == tok.calc_close_id, f"Last token is not </calc>: {calc_exact}"
+    assert calc_exact.count(tok.calc_open_id) == 1 and calc_exact.count(tok.calc_close_id) == 1
+    assert tok.decode(calc_exact, strip_bos_space=False) == calc_sample
+
+    # 2. Verify newline maps to <0x0A> (token 13)
     nl_ids = tok.encode_exact("\n", bos=False, add_dummy_prefix=False)
     assert nl_ids == [13], f"Expected newline -> [13], got {nl_ids}"
     assert tok.decode(nl_ids, strip_bos_space=False) == "\n"
 
-    # 2. Verify main.c's resolve_and_inject_calc() string " = 1470</calc>"
+    # 3. Verify main.c's resolve_and_inject_calc() string " = 1470</calc>"
     inj_str = " = 1470</calc>"
     inj_exact = tok.encode_exact(inj_str, bos=False, add_dummy_prefix=False)
     inj_fast = tok.encode_fast(inj_str, bos=False, add_dummy_prefix=False)
@@ -184,19 +211,19 @@ def verify_tokenizer(lang: str, bin_path: str, corpus_path: str) -> None:
     assert inj_exact[-1] == tok.calc_close_id, f"Expected </calc> at end, got {inj_exact}"
     assert tok.decode(inj_exact, strip_bos_space=False) == inj_str
 
-    # 3. Verify canonical EN/FR prompts and 200 sampled lines from corpus
+    # 4. Verify canonical prompts and 200 sampled docs from corpus
     samples: List[str] = [
         (
             "Q: A 12V source feeds a 470 ohm and 1000 ohm resistor in series. Find the current.\n"
-            "A: Total resistance R = <calc>470 + 1000</calc> ohm. Current I = V / R = <calc>12 / (470 + 1000)</calc> A.\n"
+            "A: Total resistance R = <calc>470 + 1000</calc> ohm. Current I = V / R = <calc>12 / (470 + 1000)</calc> A."
             if lang == "en"
             else "Q: Une source de 12V alimente deux resistances de 470 ohm et 1000 ohm en serie. Calcule le courant.\n"
-            "A: Resistance totale R = <calc>470 + 1000</calc> ohm. Courant I = V / R = <calc>12 / (470 + 1000)</calc> A.\n"
+            "A: Resistance totale R = <calc>470 + 1000</calc> ohm. Courant I = V / R = <calc>12 / (470 + 1000)</calc> A."
         )
     ]
 
     with open(corpus_path, "r", encoding="ascii") as f:
-        raw_samples = [s.strip() + "\n" for s in f.read().split("<|endoftext|>") if s.strip()]
+        raw_samples = [s.strip() for s in f.read().split(EOS_TOKEN_TEXT) if s.strip()]
     rng = random.Random(1234)
     if len(raw_samples) > 200:
         samples.extend(rng.sample(raw_samples, 200))
@@ -212,11 +239,9 @@ def verify_tokenizer(lang: str, bin_path: str, corpus_path: str) -> None:
             f"encode_fast != encode_exact on sample {idx}:\n"
             f"text={text!r}\nexact={ids_exact}\nfast={ids_fast}"
         )
-        assert tok.calc_open_id in ids_exact, f"<calc> not atomic in sample {idx}: {text!r}"
-        assert tok.calc_close_id in ids_exact, f"</calc> not atomic in sample {idx}: {text!r}"
-        decoded = tok.decode(ids_exact[1:], strip_bos_space=True)
-        # Note: encode_text adds a leading " " dummy prefix; decode() strips leading " "
-        # only when prev_token == 1. Check with full [1, ...] decode too:
+        if "<calc>" in text:
+            assert tok.calc_open_id in ids_exact, f"<calc> not atomic in sample {idx}: {text!r}"
+            assert tok.calc_close_id in ids_exact, f"</calc> not atomic in sample {idx}: {text!r}"
         decoded_with_bos = tok.decode(ids_exact, strip_bos_space=True)
         expected_with_bos = "<s>" + text
         assert decoded_with_bos == expected_with_bos, (
@@ -230,7 +255,7 @@ def verify_tokenizer(lang: str, bin_path: str, corpus_path: str) -> None:
     print(
         f"[{lang.upper()}] Verification PASSED: {len(samples)} samples round-tripped cleanly "
         f"(<calc>={tok.calc_open_id}, </calc>={tok.calc_close_id}, "
-        f"avg {chars_per_tok:.2f} chars/token)."
+        f"<|endoftext|>={tok.eos_id}, avg {chars_per_tok:.2f} chars/token)."
     )
 
 

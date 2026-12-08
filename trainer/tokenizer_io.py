@@ -16,7 +16,7 @@ import struct
 from typing import Dict, List, Optional
 
 _CHUNK_SPLIT_RE = re.compile(
-    r"(<calc>|</calc>|[\n\r\t<>0-9]| +[^\n\r\t<>0-9 ]*)"
+    r"(<\|endoftext\|>|<calc>|</calc>|[\n\r\t<>|0-9]| +[^\n\r\t<>|0-9 ]*)"
 )
 
 
@@ -65,7 +65,7 @@ class NspireTokenizer:
                 self.str_to_id[piece] = idx
 
         self.bos_id = 1
-        self.eos_id = 1
+        self.eos_id = self.str_to_id.get("<|endoftext|>", 2)
         self.calc_open_id = self.str_to_id.get("<calc>", -1)
         self.calc_close_id = self.str_to_id.get("</calc>", -1)
 
@@ -160,6 +160,8 @@ class NspireTokenizer:
                 tokens.append(self.calc_open_id)
             elif seg == "</calc>" and self.calc_close_id != -1:
                 tokens.append(self.calc_close_id)
+            elif seg == "<|endoftext|>" and self.eos_id != -1:
+                tokens.append(self.eos_id)
             else:
                 cached = self._chunk_cache.get(seg)
                 if cached is None:

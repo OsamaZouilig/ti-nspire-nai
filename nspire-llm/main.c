@@ -49,6 +49,7 @@
 #define CALC_MAX_EXPR   64
 #define CALC_OPEN_TAG   "<calc>"
 #define CALC_CLOSE_TAG  "</calc>"
+#define EOS_TOKEN_TEXT  "<|endoftext|>"
 
 /* SP804 Dual-Timer 1 (32,768 Hz crystal clock on CX & CX II) */
 #define TIMER1_LOAD     (*(volatile uint32_t *)0x900D0000)
@@ -1074,6 +1075,63 @@ static void append_tail(char *tail, size_t cap, const char *s) {
     tail[tlen + slen] = '\0';
 }
 
+static int is_stop_token(const Tokenizer *tok, int token_id) {
+    if (token_id <= 0 || token_id >= tok->vocab_size) {
+        return 1;
+    }
+    if (token_id == 1 || token_id == 2) {
+        return 1;
+    }
+    return strcmp(tok->vocab[token_id], EOS_TOKEN_TEXT) == 0;
+}
+
+static int has_stop_sequence(const char *tail) {
+    return strstr(tail, EOS_TOKEN_TEXT) != NULL ||
+           strstr(tail, "\n\n") != NULL ||
+           strstr(tail, "\nQ:") != NULL;
+}
+
+/*
+ * Handle a newly sampled piece while in CALC_STATE_NORMAL.
+ * Returns 1 to continue generation, 0 if a stop sequence was encountered.
+ */
+static int handle_normal_piece(nio_console *csl, const char *piece,
+                               CalcState *calc_state, char *tail_buf,
+                               size_t tail_cap, char *calc_expr_buf,
+                               size_t calc_buf_cap, size_t *calc_len) {
+    append_tail(tail_buf, tail_cap, piece);
+    if (has_stop_sequence(tail_buf)) {
+        return 0;
+    }
+    if (strcmp(piece, CALC_CLOSE_TAG) != 0) {
+        print_decoded_token(csl, piece);
+    }
+
+    char *tag = strstr(tail_buf, CALC_OPEN_TAG);
+    if (tag != NULL) {
+        /* Transition to IN_CALC and preserve any chars after "<calc>". */
+        *calc_state = CALC_STATE_IN_CALC;
+        *calc_len = 0;
+        calc_expr_buf[0] = '\0';
+        const char *after = tag + strlen(CALC_OPEN_TAG);
+        if (*after != '\0') {
+            size_t alen = strlen(after);
+            size_t max_keep = (calc_buf_cap > 1) ? (calc_buf_cap - 1) : 0;
+            if (alen > CALC_MAX_EXPR + 8) {
+                alen = CALC_MAX_EXPR + 8;
+            }
+            if (alen > max_keep) {
+                alen = max_keep;
+            }
+            memcpy(calc_expr_buf, after, alen);
+            calc_expr_buf[alen] = '\0';
+            *calc_len = alen;
+        }
+        tail_buf[0] = '\0';
+    }
+    return 1;
+}
+
 /*
  * Resolve a closed <calc>expr</calc> block:
  *   1. Evaluate `expr` in C via eval_math_expr().
@@ -1145,7 +1203,7 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     int aborted = 0;
 
     CalcState calc_state = CALC_STATE_NORMAL;
-    char tail_buf[16] = {0};
+    char tail_buf[32] = {0};
     char calc_expr_buf[CALC_MAX_EXPR + 16] = {0};
     size_t calc_len = 0;
 
@@ -1166,8 +1224,8 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
         }
 
         next = argmax(logits, m->cfg.vocab_size);
-        if (next == 1) {
-            break; /* BOS/EOS */
+        if (is_stop_token(tok, next)) {
+            break;
         }
 
         const char *piece = decode_token(tok, token, next);
@@ -1175,26 +1233,10 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
         token = next;
 
         if (calc_state == CALC_STATE_NORMAL) {
-            print_decoded_token(csl, piece);
-            append_tail(tail_buf, sizeof(tail_buf), piece);
-
-            char *tag = strstr(tail_buf, CALC_OPEN_TAG);
-            if (tag != NULL) {
-                /* Transition to IN_CALC and preserve any chars after "<calc>". */
-                calc_state = CALC_STATE_IN_CALC;
-                calc_len = 0;
-                calc_expr_buf[0] = '\0';
-                const char *after = tag + strlen(CALC_OPEN_TAG);
-                if (*after != '\0') {
-                    size_t alen = strlen(after);
-                    if (alen > CALC_MAX_EXPR + 8) {
-                        alen = CALC_MAX_EXPR + 8;
-                    }
-                    memcpy(calc_expr_buf, after, alen);
-                    calc_expr_buf[alen] = '\0';
-                    calc_len = alen;
-                }
-                tail_buf[0] = '\0';
+            if (!handle_normal_piece(csl, piece, &calc_state, tail_buf,
+                                     sizeof(tail_buf), calc_expr_buf,
+                                     sizeof(calc_expr_buf), &calc_len)) {
+                break;
             }
         } else {
             /* CALC_STATE_IN_CALC: buffer characters until "</calc>" or safety cap. */
@@ -1220,14 +1262,17 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                 }
                 /* Sample the next token from the injected tool-result logits. */
                 int after_calc = argmax(inj_logits, m->cfg.vocab_size);
-                if (after_calc == 1) {
+                if (is_stop_token(tok, after_calc)) {
                     break;
                 }
                 const char *after_piece = decode_token(tok, token, after_calc);
-                print_decoded_token(csl, after_piece);
-                append_tail(tail_buf, sizeof(tail_buf), after_piece);
                 gen_count++;
                 token = after_calc;
+                if (!handle_normal_piece(csl, after_piece, &calc_state, tail_buf,
+                                         sizeof(tail_buf), calc_expr_buf,
+                                         sizeof(calc_expr_buf), &calc_len)) {
+                    break;
+                }
             } else if (calc_len >= CALC_MAX_EXPR) {
                 nio_printf(" [calc limit] ");
                 nio_fflush(csl);
@@ -1458,7 +1503,7 @@ static void format_stem_prompt(LangPack lang, const char *input, char *out, size
         return;
     }
     if ((input[0] == 'Q' || input[0] == 'q') && input[1] == ':') {
-        snprintf(out, cap, "%s\nA:", input);
+        snprintf(out, cap, "Q:%s\nA:", input + 2);
     } else {
         snprintf(out, cap, "Q: %s\nA:", input);
     }
@@ -1481,8 +1526,8 @@ int main(void) {
     }
     nio_set_default(&console);
 
-    nio_printf("Step 5: Dual-Lang Q8_0 STEM LLM + <calc>\n");
-    nio_printf("=========================================\n");
+    nio_printf("Step 5B: Dual-Lang Q8_0 STEM LLM + <calc>\n");
+    nio_printf("==========================================\n");
 
     if (!select_startup_language(&console, &active_lang)) {
         exit_pause(&console);

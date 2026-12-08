@@ -2,12 +2,9 @@
 """
 Dual-language (EN/FR) synthetic STEM dataset generator for TI-Nspire Q8_0 LLM.
 
-Generates step-by-step word problems and solutions with strict ASCII-safe text
-and C-parser-verified <calc>...</calc> tool-call expressions covering:
-  - DC/AC Electronics (Ohm's law, series/parallel R, voltage divider, power,
-    RC/RL time constants, AC reactance XC/XL)
-  - SI Unit Conversions (mA/A, ohm/kohm/Mohm, uF/nF/pF, Hz/kHz/MHz, km/h <-> m/s)
-  - Algebra & Physics (linear equations, quadratic roots, kinematics)
+Generates 250K diverse step-by-step word problems, informal TI-Nspire keypad
+queries, and conversational greeting fallbacks with strict ASCII-safe text and
+C-parser-verified <calc>...</calc> tool-call expressions.
 """
 
 from __future__ import annotations
@@ -15,330 +12,615 @@ from __future__ import annotations
 import argparse
 import os
 import random
-from typing import Callable, List, Tuple
+from typing import Callable, List, Sequence, Tuple
 
 from math_eval import is_strict_ascii, sanitize_ascii, validate_calc_tags
 
 E24_OHMS = [
-    10, 12, 15, 22, 33, 47, 56, 68, 82,
+    1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 22, 27, 33, 39, 47, 56, 68, 82,
     100, 120, 150, 220, 270, 330, 390, 470, 560, 680, 820,
     1000, 1200, 1500, 2200, 3300, 4700, 6800, 10000,
 ]
-VOLTAGES = [3.3, 5, 6, 9, 12, 15, 18, 24, 30, 36, 48]
-CURRENTS_A = [0.2, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 8, 10]
-CURRENTS_MA = [5, 10, 15, 20, 25, 40, 50, 75, 100, 150, 200, 250, 500]
+VOLTAGES_STD = [1.5, 3, 3.3, 5, 6, 9, 12, 15, 18, 24, 30, 36, 48, 60, 110, 230]
+CURRENTS_A_STD = [0.1, 0.2, 0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12]
+CURRENTS_MA_STD = [2, 5, 10, 15, 20, 25, 40, 50, 75, 100, 150, 200, 250, 500]
 CAPS_UF = [1, 2.2, 4.7, 10, 22, 47, 100, 220, 470]
 INDS_MH = [1, 2.2, 4.7, 10, 22, 47, 100, 220, 470]
 FREQS_HZ = [50, 60, 100, 200, 400, 500, 1000, 2000, 5000]
 PI_STR = "3.14159"
 
+TYPOS_FR = [
+    ("intensite", "intesite"),
+    ("resistance", "resitance"),
+    ("tension", "tensoin"),
+    ("courant", "courrant"),
+    ("puissance", "puisance"),
+    ("calcule", "calc"),
+    ("parallele", "paralelle"),
+    ("equation", "equaton"),
+]
+
+TYPOS_EN = [
+    ("current", "curent"),
+    ("resistor", "resister"),
+    ("resistance", "resistence"),
+    ("voltage", "voltge"),
+    ("power", "powr"),
+    ("calculate", "calc"),
+    ("parallel", "paralel"),
+    ("equation", "equaton"),
+]
+
+GREETINGS_FR: List[Tuple[str, str]] = [
+    ("salut", "Bonjour! Pose une question de maths, physique ou electronique."),
+    ("bonjour", "Bonjour! Pose une question de maths, physique ou electronique."),
+    ("bonsoir", "Bonsoir! Pose une question de maths, physique ou electronique."),
+    ("coucou", "Salut! Je peux t'aider en maths, physique et electronique."),
+    ("hello", "Bonjour! Pose une question de maths, physique ou electronique."),
+    ("hi", "Bonjour! Pose une question de maths, physique ou electronique."),
+    ("hey", "Salut! Pose une question de maths, physique ou electronique."),
+    ("ca va", "Oui, pret pour tes calculs! Pose une question de sciences."),
+    ("comment ca va", "Tres bien! Pose une question de maths, physique ou electronique."),
+    ("aide", "Donne une formule ou un probleme (loi d'Ohm, puissance, conversions, equations)."),
+    ("help", "Donne une formule ou un probleme (loi d'Ohm, puissance, conversions, equations)."),
+    ("tu fais quoi", "Je resous des exercices de maths, physique et electronique."),
+    ("qui es tu", "Je suis un assistant STEM hors-ligne sur TI-Nspire."),
+    ("merci", "Avec plaisir! Pose une autre question quand tu veux."),
+    ("merci beaucoup", "De rien! Pret pour la prochaine question."),
+    ("au revoir", "A bientot!"),
+    ("bye", "A bientot!"),
+]
+
+GREETINGS_EN: List[Tuple[str, str]] = [
+    ("hi", "Hello! Ask a math, physics, or electronics question."),
+    ("hello", "Hello! Ask a math, physics, or electronics question."),
+    ("hey", "Hi! Ask a math, physics, or electronics question."),
+    ("salut", "Hello! Ask a math, physics, or electronics question."),
+    ("good morning", "Good morning! Ask a math, physics, or electronics question."),
+    ("good evening", "Good evening! Ask a math, physics, or electronics question."),
+    ("how are you", "Ready to help! Ask a math, physics, or electronics question."),
+    ("help", "Enter a STEM problem (Ohm's law, power, unit conversions, equations, kinematics)."),
+    ("who are you", "I am an offline STEM assistant running on TI-Nspire."),
+    ("what can you do", "I solve electronics, unit conversion, algebra, and physics problems."),
+    ("thanks", "You're welcome! Ask another STEM question anytime."),
+    ("thank you", "You're welcome! Ready for your next question."),
+    ("bye", "Goodbye!"),
+    ("goodbye", "Goodbye!"),
+]
+
 
 def _fmt_num(x: float) -> str:
-    """Format a Python int or float cleanly without scientific notation."""
     if isinstance(x, int) or (isinstance(x, float) and x.is_integer()):
         return str(int(x))
     s = f"{x:.6f}".rstrip("0").rstrip(".")
     return "0" if s in ("-0", "") else s
 
 
+def _sample_resistance(rng: random.Random, max_val: int = 5000) -> str:
+    p = rng.random()
+    if p < 0.35:
+        choices = [r for r in E24_OHMS if r <= max_val]
+        return str(rng.choice(choices))
+    if p < 0.58:
+        return str(rng.randint(1, 9))
+    if p < 0.78:
+        return str(rng.randint(10, 99))
+    if p < 0.92:
+        return str(rng.randint(100, min(999, max_val)))
+    return str(rng.randint(1000, max(1000, max_val)))
+
+
+def _sample_voltage(rng: random.Random) -> str:
+    p = rng.random()
+    if p < 0.35:
+        return _fmt_num(rng.choice(VOLTAGES_STD))
+    if p < 0.58:
+        return str(rng.randint(1, 9))
+    if p < 0.85:
+        return str(rng.randint(10, 60))
+    return _fmt_num(round(rng.uniform(1.0, 24.0), 1))
+
+
+def _sample_current_a(rng: random.Random) -> str:
+    p = rng.random()
+    if p < 0.35:
+        return _fmt_num(rng.choice(CURRENTS_A_STD))
+    if p < 0.65:
+        return str(rng.randint(1, 15))
+    return _fmt_num(round(rng.uniform(0.1, 9.9), 1))
+
+
+def _u_volt(rng: random.Random, v: str) -> str:
+    return rng.choice([f"{v}V", f"{v} V", f"{v}v", f"{v} v"])
+
+
+def _u_ohm(rng: random.Random, r: str) -> str:
+    return rng.choice([f"{r} ohm", f"{r} ohms", f"{r}ohm"])
+
+
+def _u_amp(rng: random.Random, i: str) -> str:
+    return rng.choice([f"{i} A", f"{i}A", f"{i}a", f"{i} a"])
+
+
+def _maybe_casual(rng: random.Random, q: str, lang: str) -> str:
+    """Apply realistic TI-Nspire student keypad variations to question text only."""
+    if rng.random() < 0.35:
+        q = q.lower()
+    if rng.random() < 0.30 and q.endswith((".", "?")):
+        q = q[:-1]
+    if rng.random() < 0.08:
+        typos = TYPOS_FR if lang == "fr" else TYPOS_EN
+        src, dst = rng.choice(typos)
+        if src in q:
+            q = q.replace(src, dst, 1)
+    return q
+
+
+def _pick(rng: random.Random, options: Sequence[str]) -> str:
+    return options[rng.randrange(len(options))]
+
+
 def _signed_term(val: int, var: str) -> str:
-    if val >= 0:
-        return f"+ {val}{var}"
-    return f"- {abs(val)}{var}"
+    return f"+ {val}{var}" if val >= 0 else f"- {abs(val)}{var}"
 
 
 def _signed_const(val: int) -> str:
-    if val >= 0:
-        return f"+ {val}"
-    return f"- {abs(val)}"
+    return f"+ {val}" if val >= 0 else f"- {abs(val)}"
 
 
 # ---------------------------------------------------------------------------
-# 1. DC/AC Electronics Generators
+# 1. DC/AC Electronics Generators (15+ natural phrasings each)
 # ---------------------------------------------------------------------------
 
 def gen_ohms_law(rng: random.Random, lang: str) -> Tuple[str, str]:
-    mode = rng.choice(["V", "I", "R"])
-    if mode == "V":
-        use_ma = rng.random() < 0.4
-        r = rng.choice(E24_OHMS)
-        if use_ma:
-            i_ma = rng.choice(CURRENTS_MA)
-            q = (
-                f"A {i_ma} mA current flows through a {r} ohm resistor. Find the voltage."
-                if lang == "en"
-                else f"Un courant de {i_ma} mA traverse une resistance de {r} ohm. Calcule la tension."
-            )
-            a = (
-                f"Current I = <calc>{i_ma} / 1000</calc> A. Voltage V = I * R = <calc>({i_ma} / 1000) * {r}</calc> V."
-                if lang == "en"
-                else f"Courant I = <calc>{i_ma} / 1000</calc> A. Tension V = I * R = <calc>({i_ma} / 1000) * {r}</calc> V."
-            )
-        else:
-            i_a = _fmt_num(rng.choice(CURRENTS_A))
-            q = (
-                rng.choice([
-                    f"A {i_a} A current flows through a {r} ohm resistor. What is the voltage drop?",
-                    f"Find the voltage across a {r} ohm resistor carrying {i_a} A.",
-                ])
-                if lang == "en"
-                else rng.choice([
-                    f"Un courant de {i_a} A traverse une resistance de {r} ohm. Quelle est la tension?",
-                    f"Calcule la tension aux bornes d'une resistance de {r} ohm parcourue par {i_a} A.",
-                ])
-            )
-            a = (
-                f"By Ohm's law, V = I * R = <calc>{i_a} * {r}</calc> V."
-                if lang == "en"
-                else f"D'apres la loi d'Ohm, V = I * R = <calc>{i_a} * {r}</calc> V."
-            )
-    elif mode == "I":
-        v = _fmt_num(rng.choice(VOLTAGES))
-        use_kohm = rng.random() < 0.35
+    mode = rng.choice(["I", "I", "V", "R"])  # emphasize I=V/R & U/R
+    if mode == "I":
+        use_kohm = rng.random() < 0.25
+        v = _sample_voltage(rng)
+        uv = _u_volt(rng, v)
         if use_kohm:
-            r_k = rng.choice([1, 1.5, 2.2, 3.3, 4.7, 6.8, 10, 22, 47])
-            r_k_s = _fmt_num(r_k)
-            q = (
-                f"A {v}V voltage is applied across a {r_k_s} kohm resistor. Find the current in A."
-                if lang == "en"
-                else f"Une tension de {v}V est appliquee a une resistance de {r_k_s} kohm. Calcule le courant en A."
-            )
-            a = (
-                f"R = <calc>{r_k_s} * 1000</calc> ohm. Current I = V / R = <calc>{v} / ({r_k_s} * 1000)</calc> A."
-                if lang == "en"
-                else f"R = <calc>{r_k_s} * 1000</calc> ohm. Courant I = V / R = <calc>{v} / ({r_k_s} * 1000)</calc> A."
-            )
+            rk = _fmt_num(rng.choice([1, 1.5, 2, 2.2, 3.3, 4.7, 5, 6.8, 10, 22, 47]))
+            ur = f"{rk} kohm"
+            if lang == "fr":
+                q = _pick(rng, [
+                    f"Une tension de {uv} est appliquee a une resistance de {ur}. Calcule le courant en A.",
+                    f"Une resistance de {ur} est sous {uv}. Donne l'intensite en A.",
+                    f"Calculer I avec U={uv} et R={ur}.",
+                    f"resistance {ur} sous {uv} intensite en A",
+                    f"Trouve le courant pour {uv} et {ur}.",
+                    f"U={uv} R={ur} I=?",
+                ])
+                a = f"R = <calc>{rk} * 1000</calc> ohm. Loi d'Ohm: I = U / R = <calc>{v} / ({rk} * 1000)</calc> A."
+            else:
+                q = _pick(rng, [
+                    f"A {uv} voltage is applied across a {ur} resistor. Find the current in A.",
+                    f"A {ur} resistor is under {uv}. Give the current in A.",
+                    f"Calculate I with V={uv} and R={ur}.",
+                    f"resistor {ur} under {uv} current in A",
+                    f"Find current for {uv} and {ur}.",
+                    f"V={uv} R={ur} I=?",
+                ])
+                a = f"R = <calc>{rk} * 1000</calc> ohm. Ohm's law: I = V / R = <calc>{v} / ({rk} * 1000)</calc> A."
+            return _maybe_casual(rng, q, lang), a
+
+        r = _sample_resistance(rng, max_val=2200)
+        ur = _u_ohm(rng, r)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Une resistance {ur} est sous {uv} donne intensite",
+                f"une resistance de {ur} est sous {uv} donne l'intensite",
+                f"resistance {ur} sous {uv} intensite",
+                f"Une pile de {uv} alimente une resistance de {ur}. Calcule le courant.",
+                f"Trouve le courant pour {uv} et {ur}.",
+                f"Trouve l'intensite avec {ur} sous {uv}.",
+                f"Calculer I avec U={uv} et R={ur}.",
+                f"Calcule I pour R={ur} et U={uv}.",
+                f"U={uv} R={ur} I=?",
+                f"R={ur} U={uv} donne I",
+                f"Quelle est l'intensite dans une resistance de {ur} sous {uv}?",
+                f"Quel courant traverse {ur} alimente par {uv}?",
+                f"Donne le courant pour une charge de {ur} sous {uv}.",
+                f"Sous {uv}, une resistance de {ur} laisse passer quel courant?",
+                f"Loi d'Ohm: U = {uv}, R = {ur}, trouve I.",
+                f"courant pour {ur} et {uv}",
+            ])
+            a = f"Loi d'Ohm: I = U / R = <calc>{v} / {r}</calc> A."
         else:
-            r = rng.choice(E24_OHMS[:20])
-            q = (
-                rng.choice([
-                    f"A {v}V battery connects to a {r} ohm resistor. Calculate the current.",
-                    f"Find the current when {v}V is across a {r} ohm load.",
+            q = _pick(rng, [
+                f"A {ur} resistor is under {uv}, give the current.",
+                f"resistor {ur} under {uv} current",
+                f"A {uv} battery connects to a {ur} resistor. Calculate the current.",
+                f"Find the current for {uv} and {ur}.",
+                f"Find current when {ur} is across {uv}.",
+                f"Calculate I with V={uv} and R={ur}.",
+                f"Compute I for R={ur} and V={uv}.",
+                f"V={uv} R={ur} I=?",
+                f"R={ur} V={uv} find I",
+                f"What current flows through a {ur} resistor at {uv}?",
+                f"Give the current for a {ur} load powered by {uv}.",
+                f"How much current passes through {ur} under {uv}?",
+                f"Ohm's law: V = {uv}, R = {ur}, find I.",
+                f"Determine I when voltage is {uv} and resistance is {ur}.",
+                f"current for {ur} and {uv}",
+            ])
+            a = f"Ohm's law: I = V / R = <calc>{v} / {r}</calc> A."
+        return _maybe_casual(rng, q, lang), a
+
+    if mode == "V":
+        use_ma = rng.random() < 0.30
+        r = _sample_resistance(rng, max_val=2200)
+        ur = _u_ohm(rng, r)
+        if use_ma:
+            i_ma = str(rng.choice(CURRENTS_MA_STD))
+            if lang == "fr":
+                q = _pick(rng, [
+                    f"Un courant de {i_ma} mA traverse une resistance de {ur}. Calcule la tension.",
+                    f"resistance {ur} courant {i_ma} mA tension",
+                    f"Calculer U avec R={ur} et I={i_ma} mA.",
+                    f"Trouve la tension pour {i_ma} mA dans {ur}.",
+                    f"I={i_ma} mA R={ur} U=?",
                 ])
-                if lang == "en"
-                else rng.choice([
-                    f"Une pile de {v}V alimente une resistance de {r} ohm. Calcule le courant.",
-                    f"Trouve le courant sous {v}V pour une resistance de {r} ohm.",
+                a = f"I = <calc>{i_ma} / 1000</calc> A. Loi d'Ohm: U = R * I = <calc>{r} * ({i_ma} / 1000)</calc> V."
+            else:
+                q = _pick(rng, [
+                    f"A {i_ma} mA current flows through a {ur} resistor. Find the voltage.",
+                    f"resistor {ur} current {i_ma} mA voltage",
+                    f"Calculate V with R={ur} and I={i_ma} mA.",
+                    f"Find voltage for {i_ma} mA across {ur}.",
+                    f"I={i_ma} mA R={ur} V=?",
                 ])
-            )
-            a = (
-                f"Current I = V / R = <calc>{v} / {r}</calc> A."
-                if lang == "en"
-                else f"Courant I = V / R = <calc>{v} / {r}</calc> A."
-            )
+                a = f"I = <calc>{i_ma} / 1000</calc> A. Ohm's law: V = I * R = <calc>({i_ma} / 1000) * {r}</calc> V."
+            return _maybe_casual(rng, q, lang), a
+
+        i_a = _sample_current_a(rng)
+        ui = _u_amp(rng, i_a)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Un courant de {ui} traverse une resistance de {ur}. Quelle est la tension?",
+                f"Calcule la tension aux bornes de {ur} avec un courant de {ui}.",
+                f"Une resistance {ur} parcourue par {ui} donne quelle tension?",
+                f"resistance {ur} courant {ui} tension",
+                f"Calculer U avec I={ui} et R={ur}.",
+                f"Trouve U pour R={ur} et I={ui}.",
+                f"I={ui} R={ur} U=?",
+                f"R={ur} I={ui} donne U",
+                f"Donne la tension pour {ui} dans {ur}.",
+                f"Loi d'Ohm: I = {ui}, R = {ur}, calcule U.",
+            ])
+            a = f"Loi d'Ohm: U = R * I = <calc>{r} * {i_a}</calc> V."
+        else:
+            q = _pick(rng, [
+                f"A {ui} current flows through a {ur} resistor. What is the voltage drop?",
+                f"Find the voltage across a {ur} resistor carrying {ui}.",
+                f"resistor {ur} current {ui} voltage",
+                f"Calculate V with I={ui} and R={ur}.",
+                f"Find V for R={ur} and I={ui}.",
+                f"I={ui} R={ur} V=?",
+                f"R={ur} I={ui} find V",
+                f"Give the voltage drop across {ur} at {ui}.",
+                f"Ohm's law: I = {ui}, R = {ur}, find V.",
+                f"Compute voltage when current is {ui} and resistance is {ur}.",
+            ])
+            a = f"Ohm's law: V = I * R = <calc>{i_a} * {r}</calc> V."
+        return _maybe_casual(rng, q, lang), a
+
+    # mode == "R"
+    v = _sample_voltage(rng)
+    i_a = _sample_current_a(rng)
+    uv = _u_volt(rng, v)
+    ui = _u_amp(rng, i_a)
+    if lang == "fr":
+        q = _pick(rng, [
+            f"Une resistance consomme {ui} sous {uv}. Calcule sa valeur.",
+            f"Sous {uv}, le courant est de {ui}. Trouve la resistance R.",
+            f"Calculer R avec U={uv} et I={ui}.",
+            f"tension {uv} courant {ui} resistance",
+            f"U={uv} I={ui} R=?",
+            f"I={ui} U={uv} donne R",
+            f"Quelle resistance faut-il pour avoir {ui} sous {uv}?",
+            f"Donne R pour U={uv} et I={ui}.",
+        ])
+        a = f"Loi d'Ohm: R = U / I = <calc>{v} / {i_a}</calc> ohm."
     else:
-        v = _fmt_num(rng.choice(VOLTAGES))
-        i_a = _fmt_num(rng.choice(CURRENTS_A))
-        q = (
-            f"A resistor draws {i_a} A from a {v}V source. Find its resistance."
-            if lang == "en"
-            else f"Une resistance consomme {i_a} A sous {v}V. Calcule sa valeur."
-        )
-        a = (
-            f"Resistance R = V / I = <calc>{v} / {i_a}</calc> ohm."
-            if lang == "en"
-            else f"Resistance R = V / I = <calc>{v} / {i_a}</calc> ohm."
-        )
-    return q, a
+        q = _pick(rng, [
+            f"A resistor draws {ui} from a {uv} source. Find its resistance.",
+            f"Under {uv}, current is {ui}. Calculate resistance R.",
+            f"Calculate R with V={uv} and I={ui}.",
+            f"voltage {uv} current {ui} resistance",
+            f"V={uv} I={ui} R=?",
+            f"I={ui} V={uv} find R",
+            f"What resistance gives {ui} at {uv}?",
+            f"Give R for V={uv} and I={ui}.",
+        ])
+        a = f"Ohm's law: R = V / I = <calc>{v} / {i_a}</calc> ohm."
+    return _maybe_casual(rng, q, lang), a
 
 
 def gen_series_resistors(rng: random.Random, lang: str) -> Tuple[str, str]:
-    v = _fmt_num(rng.choice(VOLTAGES))
-    n_res = 2 if rng.random() < 0.7 else 3
+    v = _sample_voltage(rng)
+    uv = _u_volt(rng, v)
+    n_res = 2 if rng.random() < 0.72 else 3
     if n_res == 2:
-        r1 = rng.choice(E24_OHMS[:22])
-        r2 = rng.choice(E24_OHMS[:22])
-        q = (
-            rng.choice([
-                f"A {v}V source feeds a {r1} ohm and {r2} ohm resistor in series. Find the current.",
-                f"Two resistors of {r1} ohm and {r2} ohm are in series across {v}V. Compute total R and current.",
+        r1 = _sample_resistance(rng, max_val=2200)
+        r2 = _sample_resistance(rng, max_val=2200)
+        ur1, ur2 = _u_ohm(rng, r1), _u_ohm(rng, r2)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Une source de {uv} alimente deux resistances de {ur1} et {ur2} en serie. Calcule le courant.",
+                f"Deux resistances de {ur1} et {ur2} sont en serie sous {uv}. Trouve R totale et le courant.",
+                f"{ur1} et {ur2} en serie sous {uv} donne intensite",
+                f"serie R1={ur1} R2={ur2} U={uv} courant",
+                f"Calcule R et I pour {ur1} et {ur2} en serie avec {uv}.",
+                f"Resistance totale et courant pour {ur1} en serie avec {ur2} sous {uv}.",
+                f"R1={ur1} R2={ur2} en serie sous {uv} I=?",
+                f"Sous {uv}, {ur1} et {ur2} sont en serie. Quel est le courant?",
             ])
-            if lang == "en"
-            else rng.choice([
-                f"Une source de {v}V alimente deux resistances de {r1} ohm et {r2} ohm en serie. Calcule le courant.",
-                f"Deux resistances de {r1} ohm et {r2} ohm sont en serie sous {v}V. Trouve R totale et le courant.",
+            a = (
+                f"Serie: R = R1 + R2 = <calc>{r1} + {r2}</calc> ohm. "
+                f"Courant I = U / R = <calc>{v} / ({r1} + {r2})</calc> A."
+            )
+        else:
+            q = _pick(rng, [
+                f"A {uv} source feeds a {ur1} and {ur2} resistor in series. Find the current.",
+                f"Two resistors of {ur1} and {ur2} are in series across {uv}. Compute total R and current.",
+                f"{ur1} and {ur2} in series under {uv} find current",
+                f"series R1={ur1} R2={ur2} V={uv} current",
+                f"Calculate R and I for {ur1} and {ur2} in series with {uv}.",
+                f"Total resistance and current for {ur1} in series with {ur2} at {uv}.",
+                f"R1={ur1} R2={ur2} in series across {uv} I=?",
+                f"Under {uv}, {ur1} and {ur2} are in series. What is the current?",
             ])
-        )
-        a = (
-            f"Total resistance R = <calc>{r1} + {r2}</calc> ohm. Current I = V / R = <calc>{v} / ({r1} + {r2})</calc> A."
-            if lang == "en"
-            else f"Resistance totale R = <calc>{r1} + {r2}</calc> ohm. Courant I = V / R = <calc>{v} / ({r1} + {r2})</calc> A."
-        )
+            a = (
+                f"Series: R = R1 + R2 = <calc>{r1} + {r2}</calc> ohm. "
+                f"Current I = V / R = <calc>{v} / ({r1} + {r2})</calc> A."
+            )
     else:
-        r1, r2, r3 = [rng.choice(E24_OHMS[:18]) for _ in range(3)]
-        q = (
-            f"Three resistors of {r1} ohm, {r2} ohm, and {r3} ohm are in series with a {v}V source. Find the current."
-            if lang == "en"
-            else f"Trois resistances de {r1} ohm, {r2} ohm et {r3} ohm sont en serie avec une source de {v}V. Calcule le courant."
-        )
-        a = (
-            f"Total R = <calc>{r1} + {r2} + {r3}</calc> ohm. Current I = <calc>{v} / ({r1} + {r2} + {r3})</calc> A."
-            if lang == "en"
-            else f"R totale = <calc>{r1} + {r2} + {r3}</calc> ohm. Courant I = <calc>{v} / ({r1} + {r2} + {r3})</calc> A."
-        )
-    return q, a
+        r1, r2, r3 = (_sample_resistance(rng, max_val=1500) for _ in range(3))
+        ur1, ur2, ur3 = _u_ohm(rng, r1), _u_ohm(rng, r2), _u_ohm(rng, r3)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Trois resistances de {ur1}, {ur2} et {ur3} sont en serie avec {uv}. Calcule le courant.",
+                f"{ur1}, {ur2}, {ur3} en serie sous {uv} trouve R totale et I.",
+                f"serie R1={ur1} R2={ur2} R3={ur3} U={uv} courant",
+            ])
+            a = (
+                f"Serie: R = <calc>{r1} + {r2} + {r3}</calc> ohm. "
+                f"Courant I = U / R = <calc>{v} / ({r1} + {r2} + {r3})</calc> A."
+            )
+        else:
+            q = _pick(rng, [
+                f"Three resistors of {ur1}, {ur2}, and {ur3} are in series with a {uv} source. Find the current.",
+                f"{ur1}, {ur2}, {ur3} in series across {uv} find total R and I.",
+                f"series R1={ur1} R2={ur2} R3={ur3} V={uv} current",
+            ])
+            a = (
+                f"Series: R = <calc>{r1} + {r2} + {r3}</calc> ohm. "
+                f"Current I = V / R = <calc>{v} / ({r1} + {r2} + {r3})</calc> A."
+            )
+    return _maybe_casual(rng, q, lang), a
 
 
 def gen_parallel_resistors(rng: random.Random, lang: str) -> Tuple[str, str]:
-    r1 = rng.choice(E24_OHMS[6:22])
-    r2 = rng.choice(E24_OHMS[6:22])
-    with_voltage = rng.random() < 0.45
-    if with_voltage:
-        v = _fmt_num(rng.choice(VOLTAGES))
-        q = (
-            f"A {v}V supply drives {r1} ohm and {r2} ohm resistors in parallel. Find equivalent R and total current."
-            if lang == "en"
-            else f"Une source de {v}V alimente {r1} ohm et {r2} ohm en parallele. Calcule R eq et le courant total."
-        )
-        a = (
-            f"R eq = <calc>({r1} * {r2}) / ({r1} + {r2})</calc> ohm. Total current I = <calc>{v} * (1 / {r1} + 1 / {r2})</calc> A."
-            if lang == "en"
-            else f"R eq = <calc>({r1} * {r2}) / ({r1} + {r2})</calc> ohm. Courant total I = <calc>{v} * (1 / {r1} + 1 / {r2})</calc> A."
-        )
+    r1 = _sample_resistance(rng, max_val=2200)
+    r2 = _sample_resistance(rng, max_val=2200)
+    ur1, ur2 = _u_ohm(rng, r1), _u_ohm(rng, r2)
+    if rng.random() < 0.45:
+        v = _sample_voltage(rng)
+        uv = _u_volt(rng, v)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Une source de {uv} alimente {ur1} et {ur2} en parallele. Calcule Req et le courant total.",
+                f"{ur1} et {ur2} en parallele sous {uv} donne Req et intensite.",
+                f"parallele R1={ur1} R2={ur2} U={uv} courant",
+                f"Sous {uv}, deux resistances {ur1} et {ur2} en parallele. Trouve Req et I.",
+            ])
+            a = (
+                f"Parallele: Req = (R1 * R2) / (R1 + R2) = <calc>({r1} * {r2}) / ({r1} + {r2})</calc> ohm. "
+                f"Courant I = <calc>{v} * (1 / {r1} + 1 / {r2})</calc> A."
+            )
+        else:
+            q = _pick(rng, [
+                f"A {uv} supply drives {ur1} and {ur2} resistors in parallel. Find equivalent R and total current.",
+                f"{ur1} and {ur2} in parallel under {uv} find Req and current.",
+                f"parallel R1={ur1} R2={ur2} V={uv} current",
+                f"Across {uv}, {ur1} and {ur2} are in parallel. Compute Req and I.",
+            ])
+            a = (
+                f"Parallel: Req = (R1 * R2) / (R1 + R2) = <calc>({r1} * {r2}) / ({r1} + {r2})</calc> ohm. "
+                f"Current I = <calc>{v} * (1 / {r1} + 1 / {r2})</calc> A."
+            )
     else:
-        q = (
-            rng.choice([
-                f"Two resistors of {r1} ohm and {r2} ohm are connected in parallel. Find the equivalent resistance.",
-                f"Calculate the parallel resistance of {r1} ohm and {r2} ohm.",
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Deux resistances de {ur1} et {ur2} sont montees en parallele. Calcule la resistance equivalente.",
+                f"Trouve la resistance equivalente de {ur1} et {ur2} en parallele.",
+                f"parallele {ur1} et {ur2} Req",
+                f"R1={ur1} R2={ur2} en parallele Req=?",
             ])
-            if lang == "en"
-            else rng.choice([
-                f"Deux resistances de {r1} ohm et {r2} ohm sont montees en parallele. Calcule la resistance equivalente.",
-                f"Trouve la resistance equivalente de {r1} ohm et {r2} ohm en parallele.",
+            a = f"Parallele: Req = (R1 * R2) / (R1 + R2) = <calc>({r1} * {r2}) / ({r1} + {r2})</calc> ohm."
+        else:
+            q = _pick(rng, [
+                f"Two resistors of {ur1} and {ur2} are connected in parallel. Find the equivalent resistance.",
+                f"Calculate the parallel resistance of {ur1} and {ur2}.",
+                f"parallel {ur1} and {ur2} Req",
+                f"R1={ur1} R2={ur2} in parallel Req=?",
             ])
-        )
-        a = (
-            f"Equivalent resistance Req = (R1 * R2) / (R1 + R2) = <calc>({r1} * {r2}) / ({r1} + {r2})</calc> ohm."
-            if lang == "en"
-            else f"Resistance equivalente Req = (R1 * R2) / (R1 + R2) = <calc>({r1} * {r2}) / ({r1} + {r2})</calc> ohm."
-        )
-    return q, a
+            a = f"Parallel: Req = (R1 * R2) / (R1 + R2) = <calc>({r1} * {r2}) / ({r1} + {r2})</calc> ohm."
+    return _maybe_casual(rng, q, lang), a
 
 
 def gen_voltage_divider(rng: random.Random, lang: str) -> Tuple[str, str]:
-    vin = _fmt_num(rng.choice(VOLTAGES))
-    r1 = rng.choice(E24_OHMS[8:24])
-    r2 = rng.choice(E24_OHMS[8:24])
-    q = (
-        rng.choice([
-            f"A voltage divider has Vin = {vin}V, top resistor R1 = {r1} ohm, and bottom R2 = {r2} ohm. Find Vout.",
-            f"Given Vin = {vin}V with R1 = {r1} ohm and R2 = {r2} ohm in a divider, calculate Vout across R2.",
+    vin = _sample_voltage(rng)
+    r1 = _sample_resistance(rng, max_val=4700)
+    r2 = _sample_resistance(rng, max_val=4700)
+    uv = _u_volt(rng, vin)
+    ur1, ur2 = _u_ohm(rng, r1), _u_ohm(rng, r2)
+    if lang == "fr":
+        q = _pick(rng, [
+            f"Un pont diviseur a Vin = {uv}, R1 = {ur1} en haut et R2 = {ur2} en bas. Calcule Vout.",
+            f"Avec Vin = {uv}, R1 = {ur1} et R2 = {ur2}, trouve la tension Vout aux bornes de R2.",
+            f"diviseur de tension Vin={uv} R1={ur1} R2={ur2} Vout",
+            f"Pont diviseur: U={uv}, R1={ur1}, R2={ur2}. Donne Vout.",
         ])
-        if lang == "en"
-        else rng.choice([
-            f"Un pont diviseur a Vin = {vin}V, R1 = {r1} ohm en haut et R2 = {r2} ohm en bas. Calcule Vout.",
-            f"Avec Vin = {vin}V, R1 = {r1} ohm et R2 = {r2} ohm, trouve la tension Vout aux bornes de R2.",
+        a = f"Pont diviseur: Vout = Vin * R2 / (R1 + R2) = <calc>{vin} * {r2} / ({r1} + {r2})</calc> V."
+    else:
+        q = _pick(rng, [
+            f"A voltage divider has Vin = {uv}, top resistor R1 = {ur1}, and bottom R2 = {ur2}. Find Vout.",
+            f"Given Vin = {uv} with R1 = {ur1} and R2 = {ur2} in a divider, calculate Vout across R2.",
+            f"voltage divider Vin={uv} R1={ur1} R2={ur2} Vout",
+            f"Divider: V={uv}, R1={ur1}, R2={ur2}. Give Vout.",
         ])
-    )
-    a = (
-        f"Vout = Vin * R2 / (R1 + R2) = <calc>{vin} * {r2} / ({r1} + {r2})</calc> V."
-        if lang == "en"
-        else f"Vout = Vin * R2 / (R1 + R2) = <calc>{vin} * {r2} / ({r1} + {r2})</calc> V."
-    )
-    return q, a
+        a = f"Voltage divider: Vout = Vin * R2 / (R1 + R2) = <calc>{vin} * {r2} / ({r1} + {r2})</calc> V."
+    return _maybe_casual(rng, q, lang), a
 
 
 def gen_electrical_power(rng: random.Random, lang: str) -> Tuple[str, str]:
     variant = rng.choice(["VI", "I2R", "V2R"])
     if variant == "VI":
-        v = _fmt_num(rng.choice(VOLTAGES))
-        i_a = _fmt_num(rng.choice(CURRENTS_A))
-        q = (
-            f"A load operates at {v}V and draws {i_a} A. Calculate the electrical power."
-            if lang == "en"
-            else f"Une charge fonctionne sous {v}V et consomme {i_a} A. Calcule la puissance electrique."
-        )
-        a = (
-            f"Power P = V * I = <calc>{v} * {i_a}</calc> W."
-            if lang == "en"
-            else f"Puissance P = V * I = <calc>{v} * {i_a}</calc> W."
-        )
+        v = _sample_voltage(rng)
+        i_a = _sample_current_a(rng)
+        uv, ui = _u_volt(rng, v), _u_amp(rng, i_a)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Une charge fonctionne sous {uv} et consomme {ui}. Calcule la puissance electrique.",
+                f"Calcule la puissance P pour U={uv} et I={ui}.",
+                f"puissance pour I={ui} et U={uv}",
+                f"U={uv} I={ui} P=?",
+                f"Donne P en watts pour {uv} et {ui}.",
+            ])
+            a = f"Puissance: P = U * I = <calc>{v} * {i_a}</calc> W."
+        else:
+            q = _pick(rng, [
+                f"A load operates at {uv} and draws {ui}. Calculate the electrical power.",
+                f"Calculate power P for V={uv} and I={ui}.",
+                f"power for I={ui} and V={uv}",
+                f"V={uv} I={ui} P=?",
+                f"Give power in watts for {uv} and {ui}.",
+            ])
+            a = f"Power: P = V * I = <calc>{v} * {i_a}</calc> W."
     elif variant == "I2R":
-        i_a = _fmt_num(rng.choice(CURRENTS_A[:7]))
-        r = rng.choice(E24_OHMS[:18])
-        q = (
-            f"A {i_a} A current passes through a {r} ohm resistor. How much power is dissipated?"
-            if lang == "en"
-            else f"Un courant de {i_a} A traverse une resistance de {r} ohm. Quelle puissance est dissipee?"
-        )
-        a = (
-            f"Power P = I^2 * R = <calc>{i_a}^2 * {r}</calc> W."
-            if lang == "en"
-            else f"Puissance P = I^2 * R = <calc>{i_a}^2 * {r}</calc> W."
-        )
+        i_a = _sample_current_a(rng)
+        r = _sample_resistance(rng, max_val=1000)
+        ui, ur = _u_amp(rng, i_a), _u_ohm(rng, r)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Un courant de {ui} traverse une resistance de {ur}. Quelle puissance est dissipee?",
+                f"puissance pour I={ui} et R={ur}",
+                f"Calculer P avec R={ur} et I={ui}.",
+                f"Calcule la puissance dissipee dans {ur} parcourue par {ui}.",
+                f"I={ui} R={ur} P=?",
+                f"resistance {ur} courant {ui} puissance",
+            ])
+            a = f"Puissance: P = I^2 * R = <calc>{i_a}^2 * {r}</calc> W."
+        else:
+            q = _pick(rng, [
+                f"A {ui} current passes through a {ur} resistor. How much power is dissipated?",
+                f"power for I={ui} and R={ur}",
+                f"Calculate P with R={ur} and I={ui}.",
+                f"Find power dissipated in {ur} carrying {ui}.",
+                f"I={ui} R={ur} P=?",
+                f"resistor {ur} current {ui} power",
+            ])
+            a = f"Power: P = I^2 * R = <calc>{i_a}^2 * {r}</calc> W."
     else:
-        v = _fmt_num(rng.choice(VOLTAGES))
-        r = rng.choice(E24_OHMS[4:20])
-        q = (
-            f"A {r} ohm resistor is connected across a {v}V source. Find the dissipated power."
-            if lang == "en"
-            else f"Une resistance de {r} ohm est branchee sur {v}V. Calcule la puissance dissipee."
-        )
-        a = (
-            f"Power P = V^2 / R = <calc>{v}^2 / {r}</calc> W."
-            if lang == "en"
-            else f"Puissance P = V^2 / R = <calc>{v}^2 / {r}</calc> W."
-        )
-    return q, a
+        v = _sample_voltage(rng)
+        r = _sample_resistance(rng, max_val=1000)
+        uv, ur = _u_volt(rng, v), _u_ohm(rng, r)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Une resistance de {ur} est branchee sur {uv}. Calcule la puissance dissipee.",
+                f"puissance pour U={uv} et R={ur}",
+                f"Calculer P avec R={ur} et U={uv}.",
+                f"U={uv} R={ur} P=?",
+                f"resistance {ur} sous {uv} puissance",
+            ])
+            a = f"Puissance: P = U^2 / R = <calc>{v}^2 / {r}</calc> W."
+        else:
+            q = _pick(rng, [
+                f"A {ur} resistor is connected across a {uv} source. Find the dissipated power.",
+                f"power for V={uv} and R={ur}",
+                f"Calculate P with R={ur} and V={uv}.",
+                f"V={uv} R={ur} P=?",
+                f"resistor {ur} under {uv} power",
+            ])
+            a = f"Power: P = V^2 / R = <calc>{v}^2 / {r}</calc> W."
+    return _maybe_casual(rng, q, lang), a
 
 
 def gen_rc_rl_time_constant(rng: random.Random, lang: str) -> Tuple[str, str]:
     if rng.random() < 0.6:
-        r_k = _fmt_num(rng.choice([1, 2.2, 4.7, 10, 22, 47, 100]))
+        rk = _fmt_num(rng.choice([1, 2.2, 4.7, 10, 22, 47, 100]))
         c_uf = _fmt_num(rng.choice(CAPS_UF))
-        q = (
-            f"An RC circuit has R = {r_k} kohm and C = {c_uf} uF. Find the time constant tau in seconds."
-            if lang == "en"
-            else f"Un circuit RC a R = {r_k} kohm et C = {c_uf} uF. Calcule la constante de temps tau en secondes."
-        )
-        a = (
-            f"R = <calc>{r_k} * 1000</calc> ohm, C = {c_uf} uF. Time constant tau = R * C = <calc>{r_k} * 1000 * {c_uf} / 1000000</calc> s."
-            if lang == "en"
-            else f"R = <calc>{r_k} * 1000</calc> ohm, C = {c_uf} uF. Constante tau = R * C = <calc>{r_k} * 1000 * {c_uf} / 1000000</calc> s."
-        )
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Un circuit RC a R = {rk} kohm et C = {c_uf} uF. Calcule la constante de temps tau en secondes.",
+                f"constante de temps RC pour R={rk} kohm C={c_uf} uF",
+                f"RC: R={rk} kohm, C={c_uf} uF. Trouve tau en s.",
+            ])
+            a = f"R = <calc>{rk} * 1000</calc> ohm. Constante tau = R * C = <calc>{rk} * 1000 * {c_uf} / 1000000</calc> s."
+        else:
+            q = _pick(rng, [
+                f"An RC circuit has R = {rk} kohm and C = {c_uf} uF. Find the time constant tau in seconds.",
+                f"RC time constant for R={rk} kohm C={c_uf} uF",
+                f"RC: R={rk} kohm, C={c_uf} uF. Find tau in s.",
+            ])
+            a = f"R = <calc>{rk} * 1000</calc> ohm. Time constant tau = R * C = <calc>{rk} * 1000 * {c_uf} / 1000000</calc> s."
     else:
         l_mh = _fmt_num(rng.choice(INDS_MH))
-        r = rng.choice(E24_OHMS[4:18])
-        q = (
-            f"An RL circuit has L = {l_mh} mH and R = {r} ohm. Calculate the time constant tau in seconds."
-            if lang == "en"
-            else f"Un circuit RL a L = {l_mh} mH et R = {r} ohm. Calcule la constante de temps tau en secondes."
-        )
-        a = (
-            f"L = <calc>{l_mh} / 1000</calc> H. Time constant tau = L / R = <calc>({l_mh} / 1000) / {r}</calc> s."
-            if lang == "en"
-            else f"L = <calc>{l_mh} / 1000</calc> H. Constante tau = L / R = <calc>({l_mh} / 1000) / {r}</calc> s."
-        )
-    return q, a
+        r = _sample_resistance(rng, max_val=1000)
+        ur = _u_ohm(rng, r)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Un circuit RL a L = {l_mh} mH et R = {ur}. Calcule la constante de temps tau en secondes.",
+                f"constante de temps RL pour L={l_mh} mH R={ur}",
+                f"RL: L={l_mh} mH, R={ur}. Trouve tau en s.",
+            ])
+            a = f"L = <calc>{l_mh} / 1000</calc> H. Constante tau = L / R = <calc>({l_mh} / 1000) / {r}</calc> s."
+        else:
+            q = _pick(rng, [
+                f"An RL circuit has L = {l_mh} mH and R = {ur}. Calculate the time constant tau in seconds.",
+                f"RL time constant for L={l_mh} mH R={ur}",
+                f"RL: L={l_mh} mH, R={ur}. Find tau in s.",
+            ])
+            a = f"L = <calc>{l_mh} / 1000</calc> H. Time constant tau = L / R = <calc>({l_mh} / 1000) / {r}</calc> s."
+    return _maybe_casual(rng, q, lang), a
 
 
 def gen_ac_reactance(rng: random.Random, lang: str) -> Tuple[str, str]:
     f = rng.choice(FREQS_HZ)
     if rng.random() < 0.5:
         c_uf = _fmt_num(rng.choice(CAPS_UF))
-        q = (
-            f"Find the capacitive reactance Xc of a {c_uf} uF capacitor at {f} Hz."
-            if lang == "en"
-            else f"Calcule la reactance capacitive Xc d'un condensateur de {c_uf} uF a {f} Hz."
-        )
-        a = (
-            f"Xc = 1 / (2 * pi * f * C) = <calc>1000000 / (2 * {PI_STR} * {f} * {c_uf})</calc> ohm."
-            if lang == "en"
-            else f"Xc = 1 / (2 * pi * f * C) = <calc>1000000 / (2 * {PI_STR} * {f} * {c_uf})</calc> ohm."
-        )
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Calcule la reactance capacitive Xc d'un condensateur de {c_uf} uF a {f} Hz.",
+                f"reactance Xc pour C={c_uf} uF et f={f} Hz",
+                f"Trouve Xc d'une capacite {c_uf} uF a {f} Hz.",
+            ])
+            a = f"Xc = 1 / (2 * pi * f * C) = <calc>1000000 / (2 * {PI_STR} * {f} * {c_uf})</calc> ohm."
+        else:
+            q = _pick(rng, [
+                f"Find the capacitive reactance Xc of a {c_uf} uF capacitor at {f} Hz.",
+                f"reactance Xc for C={c_uf} uF and f={f} Hz",
+                f"Calculate Xc of {c_uf} uF at {f} Hz.",
+            ])
+            a = f"Xc = 1 / (2 * pi * f * C) = <calc>1000000 / (2 * {PI_STR} * {f} * {c_uf})</calc> ohm."
     else:
         l_mh = _fmt_num(rng.choice(INDS_MH))
-        q = (
-            f"Find the inductive reactance XL of a {l_mh} mH inductor at {f} Hz."
-            if lang == "en"
-            else f"Calcule la reactance inductive XL d'une bobine de {l_mh} mH a {f} Hz."
-        )
-        a = (
-            f"XL = 2 * pi * f * L = <calc>2 * {PI_STR} * {f} * ({l_mh} / 1000)</calc> ohm."
-            if lang == "en"
-            else f"XL = 2 * pi * f * L = <calc>2 * {PI_STR} * {f} * ({l_mh} / 1000)</calc> ohm."
-        )
-    return q, a
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Calcule la reactance inductive XL d'une bobine de {l_mh} mH a {f} Hz.",
+                f"reactance XL pour L={l_mh} mH et f={f} Hz",
+                f"Trouve XL d'une inductance {l_mh} mH a {f} Hz.",
+            ])
+            a = f"XL = 2 * pi * f * L = <calc>2 * {PI_STR} * {f} * ({l_mh} / 1000)</calc> ohm."
+        else:
+            q = _pick(rng, [
+                f"Find the inductive reactance XL of a {l_mh} mH inductor at {f} Hz.",
+                f"reactance XL for L={l_mh} mH and f={f} Hz",
+                f"Calculate XL of {l_mh} mH at {f} Hz.",
+            ])
+            a = f"XL = 2 * pi * f * L = <calc>2 * {PI_STR} * {f} * ({l_mh} / 1000)</calc> ohm."
+    return _maybe_casual(rng, q, lang), a
 
 
 # ---------------------------------------------------------------------------
@@ -346,52 +628,54 @@ def gen_ac_reactance(rng: random.Random, lang: str) -> Tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 def gen_unit_conversion(rng: random.Random, lang: str) -> Tuple[str, str]:
-    kind = rng.choice(["mA_A", "A_mA", "kohm_ohm", "Mohm_kohm", "uF_nF", "nF_pF", "MHz_kHz", "kmh_ms", "ms_kmh"])
+    kind = rng.choice(["mA_A", "A_mA", "kohm_ohm", "ohm_kohm", "Mohm_kohm", "uF_nF", "nF_pF", "MHz_kHz", "kmh_ms", "ms_kmh"])
     if kind == "mA_A":
-        val = rng.choice([5, 12, 25, 45, 80, 120, 250, 470, 750, 1250])
-        q = f"Convert {val} mA to A." if lang == "en" else f"Convertis {val} mA en A."
-        a = f"{val} mA = <calc>{val} / 1000</calc> A."
+        val = str(rng.randint(1, 2500))
+        src_u, dst_u, expr = "mA", "A", f"{val} / 1000"
     elif kind == "A_mA":
-        val = _fmt_num(rng.choice([0.02, 0.05, 0.12, 0.25, 0.45, 0.8, 1.2, 2.5, 3.6]))
-        q = f"Convert {val} A to mA." if lang == "en" else f"Convertis {val} A en mA."
-        a = f"{val} A = <calc>{val} * 1000</calc> mA."
+        val = _fmt_num(round(rng.uniform(0.01, 5.0), 2))
+        src_u, dst_u, expr = "A", "mA", f"{val} * 1000"
     elif kind == "kohm_ohm":
-        val = _fmt_num(rng.choice([1.2, 2.2, 3.3, 4.7, 6.8, 10, 15, 47, 100]))
-        q = f"Convert {val} kohm to ohm." if lang == "en" else f"Convertis {val} kohm en ohm."
-        a = f"{val} kohm = <calc>{val} * 1000</calc> ohm."
+        val = _fmt_num(rng.choice([0.47, 1, 1.2, 2.2, 3.3, 4.7, 6.8, 10, 15, 47, 100, rng.randint(1, 50)]))
+        src_u, dst_u, expr = "kohm", "ohm", f"{val} * 1000"
+    elif kind == "ohm_kohm":
+        val = str(rng.randint(50, 50000))
+        src_u, dst_u, expr = "ohm", "kohm", f"{val} / 1000"
     elif kind == "Mohm_kohm":
         val = _fmt_num(rng.choice([0.22, 0.47, 1, 1.5, 2.2, 4.7, 10]))
-        q = f"Convert {val} Mohm to kohm." if lang == "en" else f"Convertis {val} Mohm en kohm."
-        a = f"{val} Mohm = <calc>{val} * 1000</calc> kohm."
+        src_u, dst_u, expr = "Mohm", "kohm", f"{val} * 1000"
     elif kind == "uF_nF":
-        val = _fmt_num(rng.choice([0.01, 0.047, 0.1, 0.22, 0.47, 1, 2.2, 4.7, 10]))
-        q = f"Convert {val} uF to nF." if lang == "en" else f"Convertis {val} uF en nF."
-        a = f"{val} uF = <calc>{val} * 1000</calc> nF."
+        val = _fmt_num(rng.choice([0.01, 0.047, 0.1, 0.22, 0.47, 1, 2.2, 4.7, 10, 22, 47]))
+        src_u, dst_u, expr = "uF", "nF", f"{val} * 1000"
     elif kind == "nF_pF":
         val = _fmt_num(rng.choice([0.1, 0.22, 0.47, 1, 2.2, 4.7, 10, 22, 47, 100]))
-        q = f"Convert {val} nF to pF." if lang == "en" else f"Convertis {val} nF en pF."
-        a = f"{val} nF = <calc>{val} * 1000</calc> pF."
+        src_u, dst_u, expr = "nF", "pF", f"{val} * 1000"
     elif kind == "MHz_kHz":
-        val = _fmt_num(rng.choice([0.5, 1.2, 2.4, 4, 8, 12, 16, 25, 48, 132]))
-        q = f"Convert {val} MHz to kHz." if lang == "en" else f"Convertis {val} MHz en kHz."
-        a = f"{val} MHz = <calc>{val} * 1000</calc> kHz."
+        val = _fmt_num(rng.choice([0.5, 1, 1.2, 2.4, 4, 8, 12, 16, 25, 48, 132]))
+        src_u, dst_u, expr = "MHz", "kHz", f"{val} * 1000"
     elif kind == "kmh_ms":
-        val = rng.choice([18, 27, 36, 45, 54, 72, 90, 108, 120, 130])
-        q = f"Convert {val} km/h to m/s." if lang == "en" else f"Convertis {val} km/h en m/s."
-        a = (
-            f"Speed in m/s = <calc>{val} / 3.6</calc> m/s."
-            if lang == "en"
-            else f"Vitesse en m/s = <calc>{val} / 3.6</calc> m/s."
-        )
+        val = str(rng.randint(10, 200))
+        src_u, dst_u, expr = "km/h", "m/s", f"{val} / 3.6"
     else:
-        val = rng.choice([5, 8, 10, 12, 15, 20, 25, 30, 35])
-        q = f"Convert {val} m/s to km/h." if lang == "en" else f"Convertis {val} m/s en km/h."
-        a = (
-            f"Speed in km/h = <calc>{val} * 3.6</calc> km/h."
-            if lang == "en"
-            else f"Vitesse en km/h = <calc>{val} * 3.6</calc> km/h."
-        )
-    return q, a
+        val = str(rng.randint(2, 60))
+        src_u, dst_u, expr = "m/s", "km/h", f"{val} * 3.6"
+
+    if lang == "fr":
+        q = _pick(rng, [
+            f"Convertis {val} {src_u} en {dst_u}.",
+            f"Conversion: {val} {src_u} en {dst_u}",
+            f"{val} {src_u} = ? {dst_u}",
+            f"Combien font {val} {src_u} en {dst_u}?",
+        ])
+    else:
+        q = _pick(rng, [
+            f"Convert {val} {src_u} to {dst_u}.",
+            f"Conversion: {val} {src_u} to {dst_u}",
+            f"{val} {src_u} = ? {dst_u}",
+            f"How many {dst_u} is {val} {src_u}?",
+        ])
+    a = f"{val} {src_u} = <calc>{expr}</calc> {dst_u}."
+    return _maybe_casual(rng, q, lang), a
 
 
 # ---------------------------------------------------------------------------
@@ -399,40 +683,38 @@ def gen_unit_conversion(rng: random.Random, lang: str) -> Tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 def gen_linear_equation(rng: random.Random, lang: str) -> Tuple[str, str]:
-    a_coef = rng.choice([2, 3, 4, 5, 6, 7, 8, 9, 10, 12])
-    b_coef = rng.randint(-30, 30)
+    a_coef = rng.randint(2, 15)
+    b_coef = rng.randint(-35, 35)
     if b_coef == 0:
         b_coef = 7
-    c_val = rng.randint(-40, 60)
+    c_val = rng.randint(-50, 80)
     eq = f"{a_coef}x {_signed_const(b_coef)} = {c_val}"
     rhs = f"{c_val} - {b_coef}" if b_coef > 0 else f"{c_val} + {abs(b_coef)}"
-    q = (
-        rng.choice([
-            f"Solve for x: {eq}.",
-            f"Find x in the linear equation {eq}.",
-        ])
-        if lang == "en"
-        else rng.choice([
+    if lang == "fr":
+        q = _pick(rng, [
             f"Resous pour x : {eq}.",
             f"Trouve x dans l'equation {eq}.",
+            f"resoudre {eq}",
+            f"equation {eq} trouve x",
         ])
-    )
-    ans = (
-        f"Isolate {a_coef}x = <calc>{rhs}</calc>. Then x = <calc>({rhs}) / {a_coef}</calc>."
-        if lang == "en"
-        else f"On isole {a_coef}x = <calc>{rhs}</calc>. Donc x = <calc>({rhs}) / {a_coef}</calc>."
-    )
-    return q, ans
+        ans = f"On isole {a_coef}x = <calc>{rhs}</calc>. Donc x = <calc>({rhs}) / {a_coef}</calc>."
+    else:
+        q = _pick(rng, [
+            f"Solve for x: {eq}.",
+            f"Find x in the linear equation {eq}.",
+            f"solve {eq}",
+            f"equation {eq} find x",
+        ])
+        ans = f"Isolate {a_coef}x = <calc>{rhs}</calc>. Then x = <calc>({rhs}) / {a_coef}</calc>."
+    return _maybe_casual(rng, q, lang), ans
 
 
 def gen_quadratic_roots(rng: random.Random, lang: str) -> Tuple[str, str]:
-    # Construct real-root quadratics a*x^2 + b*x + c = 0 with a in [1..4]
     a_c = rng.choice([1, 1, 2, 3])
-    r1 = rng.randint(-8, 8)
-    r2 = rng.randint(-8, 8)
+    r1 = rng.randint(-9, 9)
+    r2 = rng.randint(-9, 9)
     b_c = -a_c * (r1 + r2)
     c_c = a_c * r1 * r2
-    # Guarantee clean non-trivial terms
     if b_c == 0 and c_c == 0:
         r1, r2 = 2, -3
         b_c = -a_c * (r1 + r2)
@@ -449,117 +731,142 @@ def gen_quadratic_roots(rng: random.Random, lang: str) -> Tuple[str, str]:
     disc_expr = f"{b_expr}^2 - 4 * {a_c} * {c_expr}"
     denom = 2 * a_c
 
-    q = (
-        f"Find the real roots of {eq}."
-        if lang == "en"
-        else f"Trouve les racines reelles de {eq}."
-    )
-    if r1 == r2:
-        ans = (
-            f"Discriminant D = <calc>{disc_expr}</calc>. Double root x = <calc>{neg_b} / {denom}</calc>."
-            if lang == "en"
-            else f"Discriminant D = <calc>{disc_expr}</calc>. Racine double x = <calc>{neg_b} / {denom}</calc>."
-        )
+    if lang == "fr":
+        q = _pick(rng, [
+            f"Trouve les racines reelles de {eq}.",
+            f"Resous l'equation {eq}.",
+            f"racines de {eq}",
+        ])
+        if r1 == r2:
+            ans = f"Discriminant D = <calc>{disc_expr}</calc>. Racine double x = <calc>{neg_b} / {denom}</calc>."
+        else:
+            root1 = f"({neg_b} + ({disc_expr})^0.5) / {denom}"
+            root2 = f"({neg_b} - ({disc_expr})^0.5) / {denom}"
+            ans = f"D = <calc>{disc_expr}</calc>. Racines: x1 = <calc>{root1}</calc>, x2 = <calc>{root2}</calc>."
     else:
-        root1_expr = f"({neg_b} + ({disc_expr})^0.5) / {denom}"
-        root2_expr = f"({neg_b} - ({disc_expr})^0.5) / {denom}"
-        ans = (
-            f"D = <calc>{disc_expr}</calc>. Roots: x1 = <calc>{root1_expr}</calc>, x2 = <calc>{root2_expr}</calc>."
-            if lang == "en"
-            else f"D = <calc>{disc_expr}</calc>. Racines : x1 = <calc>{root1_expr}</calc>, x2 = <calc>{root2_expr}</calc>."
-        )
-    return q, ans
+        q = _pick(rng, [
+            f"Find the real roots of {eq}.",
+            f"Solve the quadratic {eq}.",
+            f"roots of {eq}",
+        ])
+        if r1 == r2:
+            ans = f"Discriminant D = <calc>{disc_expr}</calc>. Double root x = <calc>{neg_b} / {denom}</calc>."
+        else:
+            root1 = f"({neg_b} + ({disc_expr})^0.5) / {denom}"
+            root2 = f"({neg_b} - ({disc_expr})^0.5) / {denom}"
+            ans = f"D = <calc>{disc_expr}</calc>. Roots: x1 = <calc>{root1}</calc>, x2 = <calc>{root2}</calc>."
+    return _maybe_casual(rng, q, lang), ans
 
 
 def gen_kinematics(rng: random.Random, lang: str) -> Tuple[str, str]:
     mode = rng.choice(["dist", "vel", "accel", "fall"])
     if mode == "dist":
-        v = rng.choice([0, 2, 4, 5, 8, 10, 12, 15, 20])
+        v = rng.randint(0, 25)
         a = _fmt_num(rng.choice([1, 1.5, 2, 2.5, 3, 4, 5, 9.81]))
-        t = rng.choice([2, 3, 4, 5, 6, 8, 10, 12])
-        q = (
-            f"An object starts at {v} m/s with acceleration {a} m/s^2 for {t} s. Find the distance."
-            if lang == "en"
-            else f"Un objet part a {v} m/s avec une acceleration de {a} m/s^2 pendant {t} s. Calcule la distance."
-        )
-        ans = (
-            f"Distance d = v*t + 0.5*a*t^2 = <calc>{v} * {t} + 0.5 * {a} * {t}^2</calc> m."
-            if lang == "en"
-            else f"Distance d = v*t + 0.5*a*t^2 = <calc>{v} * {t} + 0.5 * {a} * {t}^2</calc> m."
-        )
+        t = rng.randint(1, 15)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Un objet part a {v} m/s avec une acceleration de {a} m/s^2 pendant {t} s. Calcule la distance.",
+                f"distance pour v0={v} m/s a={a} m/s^2 t={t} s",
+                f"Cinematique: v={v} m/s, a={a} m/s^2, t={t} s. Trouve d.",
+            ])
+            ans = f"Distance: d = v*t + 0.5*a*t^2 = <calc>{v} * {t} + 0.5 * {a} * {t}^2</calc> m."
+        else:
+            q = _pick(rng, [
+                f"An object starts at {v} m/s with acceleration {a} m/s^2 for {t} s. Find the distance.",
+                f"distance for v0={v} m/s a={a} m/s^2 t={t} s",
+                f"Kinematics: v={v} m/s, a={a} m/s^2, t={t} s. Find d.",
+            ])
+            ans = f"Distance: d = v*t + 0.5*a*t^2 = <calc>{v} * {t} + 0.5 * {a} * {t}^2</calc> m."
     elif mode == "vel":
-        v0 = rng.choice([0, 3, 5, 10, 12, 18, 25])
+        v0 = rng.randint(0, 30)
         a = _fmt_num(rng.choice([1.5, 2, 3, 4, 5, -2, -3]))
-        t = rng.choice([2, 3, 4, 5, 6, 8])
+        t = rng.randint(2, 10)
         a_expr = f"({a})" if str(a).startswith("-") else a
-        q = (
-            f"A car starts at {v0} m/s and accelerates at {a} m/s^2 for {t} s. Find final velocity."
-            if lang == "en"
-            else f"Une voiture part a {v0} m/s avec une acceleration de {a} m/s^2 pendant {t} s. Calcule sa vitesse finale."
-        )
-        ans = (
-            f"Final velocity v = v0 + a*t = <calc>{v0} + {a_expr} * {t}</calc> m/s."
-            if lang == "en"
-            else f"Vitesse finale v = v0 + a*t = <calc>{v0} + {a_expr} * {t}</calc> m/s."
-        )
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Une voiture part a {v0} m/s avec une acceleration de {a} m/s^2 pendant {t} s. Calcule sa vitesse finale.",
+                f"vitesse finale pour v0={v0} m/s a={a} m/s^2 t={t} s",
+            ])
+            ans = f"Vitesse finale: v = v0 + a*t = <calc>{v0} + {a_expr} * {t}</calc> m/s."
+        else:
+            q = _pick(rng, [
+                f"A car starts at {v0} m/s and accelerates at {a} m/s^2 for {t} s. Find final velocity.",
+                f"final velocity for v0={v0} m/s a={a} m/s^2 t={t} s",
+            ])
+            ans = f"Final velocity: v = v0 + a*t = <calc>{v0} + {a_expr} * {t}</calc> m/s."
     elif mode == "accel":
-        vi = rng.choice([0, 4, 6, 10, 15, 20])
-        vf = vi + rng.choice([8, 12, 16, 20, 24, 30])
-        t = rng.choice([2, 4, 5, 6, 8, 10])
-        q = (
-            f"Speed increases from {vi} m/s to {vf} m/s in {t} s. Calculate the acceleration."
-            if lang == "en"
-            else f"La vitesse passe de {vi} m/s a {vf} m/s en {t} s. Calcule l'acceleration."
-        )
-        ans = (
-            f"Acceleration a = (vf - vi) / t = <calc>({vf} - {vi}) / {t}</calc> m/s^2."
-            if lang == "en"
-            else f"Acceleration a = (vf - vi) / t = <calc>({vf} - {vi}) / {t}</calc> m/s^2."
-        )
+        vi = rng.randint(0, 20)
+        vf = vi + rng.randint(4, 35)
+        t = rng.randint(2, 12)
+        if lang == "fr":
+            q = _pick(rng, [
+                f"La vitesse passe de {vi} m/s a {vf} m/s en {t} s. Calcule l'acceleration.",
+                f"acceleration de {vi} m/s a {vf} m/s en {t} s",
+            ])
+            ans = f"Acceleration: a = (vf - vi) / t = <calc>({vf} - {vi}) / {t}</calc> m/s^2."
+        else:
+            q = _pick(rng, [
+                f"Speed increases from {vi} m/s to {vf} m/s in {t} s. Calculate the acceleration.",
+                f"acceleration from {vi} m/s to {vf} m/s in {t} s",
+            ])
+            ans = f"Acceleration: a = (vf - vi) / t = <calc>({vf} - {vi}) / {t}</calc> m/s^2."
     else:
-        t = _fmt_num(rng.choice([1, 1.5, 2, 2.5, 3, 4, 5, 6]))
-        q = (
-            f"A stone drops from rest for {t} s under g = 9.81 m/s^2. How far does it fall?"
-            if lang == "en"
-            else f"Une pierre tombe sans vitesse initiale pendant {t} s avec g = 9.81 m/s^2. Calcule la hauteur de chute."
-        )
-        ans = (
-            f"Height h = 0.5 * g * t^2 = <calc>0.5 * 9.81 * {t}^2</calc> m."
-            if lang == "en"
-            else f"Hauteur h = 0.5 * g * t^2 = <calc>0.5 * 9.81 * {t}^2</calc> m."
-        )
-    return q, ans
+        t = _fmt_num(rng.choice([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8]))
+        if lang == "fr":
+            q = _pick(rng, [
+                f"Une pierre tombe sans vitesse initiale pendant {t} s avec g = 9.81 m/s^2. Calcule la hauteur de chute.",
+                f"chute libre pendant {t} s hauteur",
+            ])
+            ans = f"Hauteur: h = 0.5 * g * t^2 = <calc>0.5 * 9.81 * {t}^2</calc> m."
+        else:
+            q = _pick(rng, [
+                f"A stone drops from rest for {t} s under g = 9.81 m/s^2. How far does it fall?",
+                f"free fall for {t} s distance",
+            ])
+            ans = f"Height: h = 0.5 * g * t^2 = <calc>0.5 * 9.81 * {t}^2</calc> m."
+    return _maybe_casual(rng, q, lang), ans
 
 
-GENERATORS: List[Tuple[int, Callable[[random.Random, str], Tuple[str, str]]]] = [
-    # DC/AC Electronics (~50%)
-    (10, gen_ohms_law),
-    (10, gen_series_resistors),
-    (8, gen_parallel_resistors),
-    (7, gen_voltage_divider),
-    (7, gen_electrical_power),
-    (5, gen_rc_rl_time_constant),
-    (5, gen_ac_reactance),
-    # SI Unit Conversions (~18%)
-    (18, gen_unit_conversion),
-    # Algebra & Physics (~32%)
-    (11, gen_linear_equation),
-    (9, gen_quadratic_roots),
-    (10, gen_kinematics),
+def gen_greeting(rng: random.Random, lang: str) -> Tuple[str, str]:
+    table = GREETINGS_FR if lang == "fr" else GREETINGS_EN
+    q, a = rng.choice(table)
+    if rng.random() < 0.25:
+        q = q + rng.choice(["!", " ?", ""])
+    return q, a
+
+
+GENERATORS: List[Tuple[int, Callable[[random.Random, str], Tuple[str, str]], bool]] = [
+    # DC/AC Electronics (~55%), bool = requires_calc
+    (18, gen_ohms_law, True),
+    (11, gen_series_resistors, True),
+    (8, gen_parallel_resistors, True),
+    (6, gen_voltage_divider, True),
+    (10, gen_electrical_power, True),
+    (4, gen_rc_rl_time_constant, True),
+    (4, gen_ac_reactance, True),
+    # SI Unit Conversions (~15%)
+    (15, gen_unit_conversion, True),
+    # Algebra & Physics (~23%)
+    (9, gen_linear_equation, True),
+    (7, gen_quadratic_roots, True),
+    (7, gen_kinematics, True),
+    # Conversational greeting & help fallbacks (~1.2%)
+    (1, gen_greeting, False),
 ]
 
 
-def build_weighted_pool() -> List[Callable[[random.Random, str], Tuple[str, str]]]:
-    pool: List[Callable[[random.Random, str], Tuple[str, str]]] = []
-    for weight, fn in GENERATORS:
-        pool.extend([fn] * weight)
+def build_weighted_pool() -> List[Tuple[Callable[[random.Random, str], Tuple[str, str]], bool]]:
+    pool: List[Tuple[Callable[[random.Random, str], Tuple[str, str]], bool]] = []
+    for weight, fn, req_calc in GENERATORS:
+        pool.extend([(fn, req_calc)] * weight)
     return pool
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate EN or FR synthetic STEM dataset.")
     parser.add_argument("--lang", choices=["en", "fr"], required=True, help="Target language")
-    parser.add_argument("--num_samples", type=int, default=100000, help="Number of Q/A samples")
+    parser.add_argument("--num_samples", type=int, default=250000, help="Number of Q/A samples")
     parser.add_argument(
         "--output",
         type=str,
@@ -576,23 +883,26 @@ def main() -> None:
     pool = build_weighted_pool()
 
     total_calc_tags = 0
+    total_greetings = 0
     max_calc_len = 0
     samples_preview: List[str] = []
 
     with open(out_path, "w", encoding="ascii", newline="\n") as f:
         for i in range(args.num_samples):
-            gen_fn = pool[rng.randrange(len(pool))]
+            gen_fn, req_calc = pool[rng.randrange(len(pool))]
             q_raw, a_raw = gen_fn(rng, args.lang)
             q_clean = sanitize_ascii(q_raw)
             a_clean = sanitize_ascii(a_raw)
-            sample = f"Q: {q_clean}\nA: {a_clean}\n"
+            sample = f"Q: {q_clean}\nA: {a_clean}"
 
             if not is_strict_ascii(sample):
                 raise ValueError(f"Non-ASCII character leaked into sample {i}: {sample!r}")
 
             calc_checks = validate_calc_tags(a_clean)
-            if not calc_checks:
-                raise ValueError(f"No <calc> tag found in sample {i}: {sample!r}")
+            if req_calc and not calc_checks:
+                raise ValueError(f"No <calc> tag found in STEM sample {i}: {sample!r}")
+            if not req_calc:
+                total_greetings += 1
             for expr, _res, err in calc_checks:
                 if err != 0:
                     raise ValueError(f"Invalid <calc> expr ({err}) in sample {i}: {expr!r}")
@@ -603,12 +913,17 @@ def main() -> None:
             f.write(sample)
             f.write("<|endoftext|>\n")
 
-            if i < 3:
-                samples_preview.append(sample.strip())
+            if i < 4:
+                samples_preview.append(sample)
 
     size_mb = os.path.getsize(out_path) / (1024 * 1024)
-    print(f"Generated {args.num_samples:,} {args.lang.upper()} samples -> {out_path} ({size_mb:.2f} MB)")
-    print(f"Validated {total_calc_tags:,} <calc> expressions (0 errors, max expr len = {max_calc_len} chars)")
+    print(
+        f"Generated {args.num_samples:,} {args.lang.upper()} samples -> {out_path} ({size_mb:.2f} MB)"
+    )
+    print(
+        f"Validated {total_calc_tags:,} <calc> expressions (0 errors, max expr len = {max_calc_len} chars, "
+        f"greetings = {total_greetings:,})"
+    )
     print("--- Sample previews ---")
     for idx, s in enumerate(samples_preview, 1):
         print(f"[{idx}]\n{s}")

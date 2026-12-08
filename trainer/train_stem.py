@@ -29,14 +29,16 @@ from tokenizer_io import NspireTokenizer
 
 SAMPLE_PROMPTS: Dict[str, List[str]] = {
     "en": [
+        "Q: a 6 ohm resistor under 12v give current\nA:",
+        "Q: hi\nA:",
+        "Q: power for I=2A and R=6 ohm\nA:",
         "Q: A 12V source feeds a 470 ohm and 1000 ohm resistor in series. Find the current.\nA:",
-        "Q: Convert 4.7 kohm to ohm.\nA:",
-        "Q: Solve for x: 4x + 8 = 20.\nA:",
     ],
     "fr": [
+        "Q: une resistance 6 ohm est sous 12v donne intesite\nA:",
+        "Q: salut\nA:",
+        "Q: puissance pour I=2A et R=6 ohm\nA:",
         "Q: Une source de 12V alimente deux resistances de 470 ohm et 1000 ohm en serie. Calcule le courant.\nA:",
-        "Q: Convertis 4.7 kohm en ohm.\nA:",
-        "Q: Resous pour x : 4x + 8 = 20.\nA:",
     ],
 }
 
@@ -52,13 +54,16 @@ def load_or_tokenize_dataset(
     """Tokenize `<|endoftext|>`-delimited samples and split 98% train / 2% val."""
     data_mtime = os.path.getmtime(data_path)
     tok_mtime = os.path.getmtime(tokenizer_path)
+    tok = NspireTokenizer(tokenizer_path, vocab_size=vocab_size)
 
     if os.path.isfile(cache_path):
         cached = np.load(cache_path, allow_pickle=False)
         if (
-            float(cached["data_mtime"]) == data_mtime
+            "eos_id" in cached
+            and float(cached["data_mtime"]) == data_mtime
             and float(cached["tok_mtime"]) == tok_mtime
             and int(cached["max_seq_len"]) == max_seq_len
+            and int(cached["eos_id"]) == tok.eos_id
         ):
             print(f"Loaded tokenized cache from {cache_path}")
             flat = cached["tokens"]
@@ -67,19 +72,18 @@ def load_or_tokenize_dataset(
             seqs = [flat[offsets[i] : offsets[i + 1]] for i in range(len(offsets) - 1)]
             return seqs[:split_idx], seqs[split_idx:]
 
-    tok = NspireTokenizer(tokenizer_path, vocab_size=vocab_size)
     with open(data_path, "r", encoding="ascii") as f:
-        raw_docs = [s.strip() + "\n" for s in f.read().split("<|endoftext|>") if s.strip()]
+        raw_docs = [s.strip() for s in f.read().split("<|endoftext|>") if s.strip()]
 
-    print(f"Tokenizing {len(raw_docs):,} samples with NspireTokenizer...")
+    print(f"Tokenizing {len(raw_docs):,} samples with NspireTokenizer (eos_id={tok.eos_id})...")
     seqs: List[np.ndarray] = []
     truncated = 0
     for doc in tqdm(raw_docs, desc="Tokenizing", unit="doc"):
         ids = tok.encode_fast(doc, bos=True, add_dummy_prefix=True)
-        ids.append(1)  # EOS = 1 matching main.c stop condition
+        ids.append(tok.eos_id)
         if len(ids) > max_seq_len:
             ids = ids[:max_seq_len]
-            ids[-1] = 1
+            ids[-1] = tok.eos_id
             truncated += 1
         seqs.append(np.asarray(ids, dtype=np.uint16))
 
@@ -105,6 +109,7 @@ def load_or_tokenize_dataset(
         data_mtime=np.float64(data_mtime),
         tok_mtime=np.float64(tok_mtime),
         max_seq_len=np.int64(max_seq_len),
+        eos_id=np.int64(tok.eos_id),
     )
     avg_len = float(lengths.mean())
     print(
@@ -182,7 +187,9 @@ def log_sample_generations(
     for prompt in SAMPLE_PROMPTS[lang]:
         p_ids = tok.encode_fast(prompt, bos=True, add_dummy_prefix=True)
         idx = torch.tensor([p_ids], dtype=torch.long, device=device)
-        out_ids = model.generate_greedy(idx, max_new_tokens=64, eos_token_id=1)[0].tolist()
+        out_ids = model.generate_greedy(
+            idx, max_new_tokens=96, eos_token_ids=(1, tok.eos_id)
+        )[0].tolist()
         gen_only = out_ids[len(p_ids) :]
         gen_text = tok.decode(gen_only, strip_bos_space=False)
         calcs = validate_calc_tags(gen_text)
@@ -202,10 +209,10 @@ def main() -> None:
     parser.add_argument("--tokenizer", type=str, default=None, help="Tokenizer binary path")
     parser.add_argument("--out_dir", type=str, default=None, help="Output directory")
     parser.add_argument("--batch_size", type=int, default=64, help="Batch size")
-    parser.add_argument("--max_steps", type=int, default=5000, help="Training steps")
+    parser.add_argument("--max_steps", type=int, default=8000, help="Training steps")
     parser.add_argument("--lr", type=float, default=5e-4, help="Peak learning rate")
     parser.add_argument("--min_lr", type=float, default=5e-5, help="Minimum cosine LR")
-    parser.add_argument("--warmup_steps", type=int, default=200, help="Linear warmup steps")
+    parser.add_argument("--warmup_steps", type=int, default=300, help="Linear warmup steps")
     parser.add_argument("--eval_interval", type=int, default=500, help="Val eval interval")
     parser.add_argument("--sample_interval", type=int, default=1000, help="Sample generation interval")
     parser.add_argument("--val_batches", type=int, default=40, help="Batches per val eval")
