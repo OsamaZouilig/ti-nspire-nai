@@ -16,7 +16,7 @@ MAKEPRG  = make-prg
 # register set and lack of DSP multiply-accumulate forms).
 # -march=armv5te enables ARM926EJ-S DSP integer multiply-accumulate
 # instructions (e.g. MLA, SMLABB/SMLABT) instead of multi-instruction sequences.
-GCCFLAGS  = -Wall -Wextra -O3 -marm -march=armv5te
+GCCFLAGS  = -Wall -Wextra -O3 -marm -mcpu=arm926ej-s -msoft-float -funroll-loops
 LDFLAGS   = -lnspireio -Wl,--no-warn-rwx-segments
 ZEHNFLAGS = --name "$(EXE)"
 

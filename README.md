@@ -18,17 +18,19 @@ Calculate Natively: As soon as the C program sees <calc>, it pauses text generat
 
 Keep Talking: The exact answer is fed back into the model's memory (KV-cache) so it finishes the sentence cleanly (A.).
 
-Real Hardware Benchmarks (TI-Nspire CX CAS @ 132 MHz)
+## Real Hardware Benchmarks (`v1.0` Baseline)
 
-Processor: ARM926EJ-S @ 132 MHz (software floating-point)
+The `v1.0` `.tns` binaries (`nspire-bench.tns` and `nai.tns` / `nspire-llm.tns`) run **natively out-of-the-box on both TI-Nspire CX and CX II / CX II-T models** under Ndless without needing a separate binary format.
 
-RAM Limit: ~24 MB max contiguous heap (weights are loaded one layer at a time so it fits)
+| Calculator Model | CPU Clock | Max Contiguous `malloc()` | Raw `INT8` MatMul (`512x512`) | End-to-End LLM Speed (`v1.0`) |
+| --- | --- | --- | --- | --- |
+| **TI-Nspire CX CAS** *(Nover 3 overclocked)* | ~220–240 MHz *(stock 132 MHz)* | ~24 MB | **20.59 MMAC/s** | **~0.93–1.66 tok/s** |
+| **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(stock)* | **22 MB** (`23,068,672` B, 0 RAM errs) | **35.54 MMAC/s** *(262.1M MACs in 7,375 ms)* | **1.10 tok/s** *(FR `/demo`: 47 tok in 42,353 ms)* |
 
-Raw INT8 Speed: ~20.59 MMAC/s
-
-Model Size: ~9 MB per language (Q8_0 8-bit quantized, 6 layers, dim=288, 4,096-token vocabulary)
-
-Text Speed: ~1.0 to 1.66 tokens/sec on the 132 MHz CX CAS (testing on the 396 MHz CX II CAS next, which should be roughly 3× faster)
+> **Notes:**
+> - Earlier CX CAS numbers (`20.59 MMAC/s`, `~0.93–1.66 tok/s`) were measured with **Nover 3 overclocking active (~220–240 MHz)** rather than stock 132 MHz.
+> - **Model footprint:** ~8.06 MB per language (`Q8_0` 8-bit quantized, 6 layers, `dim=288`, `hidden_dim=768`, `vocab_size=4096`).
+> - **`v1.1` Optimizations:** Preloads the entire `model_q8.bin.tns` into a single contiguous RAM allocation at startup (with per-tensor and flash-streaming fallbacks), adds a 2-row tiled 8x-unrolled ARMv5TE `SMLABB` `INT8` dot-product kernel, hoists attention `k_scale`, and compiles with `-O3 -marm -mcpu=arm926ej-s -msoft-float -funroll-loops`.
 
 Example on the Calculator
 
@@ -95,7 +97,7 @@ make clean && make CX2=1   # TI-Nspire CX II / CX II CAS
 cd trainer
 pip install -r requirements.txt
 
-python generate_stem_data.py --lang fr --samples 250000
+python generate_stem_data.py --lang fr --num_samples 250000
 python train_tokenizer.py --lang fr
 python train_stem.py --lang fr
 python export_q8.py --lang fr
@@ -105,9 +107,11 @@ python export_q8.py --lang fr
 
 What's Next
 
-[ ] Test and benchmark the CX2=1 build on a TI-Nspire CX II CAS (396 MHz)
+[x] Test and benchmark natively on a TI-Nspire CX II-T CAS (396 MHz, OS 5.3.0.564 + Ndless 5.3)
 
-[ ] Optimize the inner matmul() loop in ARM assembly/C for faster token speeds
+[x] Optimize the inner `matmul()` loop (`SMLABB` 2-row tiling, 8x unrolling) and add whole-model RAM preloading (`v1.1`)
+
+[ ] Benchmark `v1.1` throughput on CX II-T CAS & CX CAS
 
 [ ] Add 4-bit quantization (Q4_0) so bigger models can fit in RAM
 

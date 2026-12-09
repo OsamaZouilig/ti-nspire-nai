@@ -20,17 +20,19 @@ Calculer en natif : Dès que le programme C détecte <calc>, il met en pause la 
 
 Continuer la phrase : La réponse exacte est réinjectée dans la mémoire du modèle (cache KV) pour qu'il termine sa phrase proprement (A.).
 
-Benchmarks sur matériel réel (TI-Nspire CX CAS @ 132 MHz)
+## Benchmarks sur matériel réel (Base `v1.0`)
 
-Processeur : ARM926EJ-S @ 132 MHz (virgule flottante logicielle)
+Les binaires `.tns` de la version `v1.0` (`nspire-bench.tns` et `nai.tns` / `nspire-llm.tns`) fonctionnent **nativement tels quels sur les modèles TI-Nspire CX et CX II / CX II-T** sous Ndless, sans nécessiter de format binaire séparé.
 
-Limite RAM : ~24 Mo max de tas contigu (les poids sont chargés couche par couche pour tenir en mémoire)
+| Modèle de calculatrice | Fréquence CPU | Tas `malloc()` contigu max | MatMul `INT8` brut (`512x512`) | Vitesse LLM bout-en-bout (`v1.0`) |
+| --- | --- | --- | --- | --- |
+| **TI-Nspire CX CAS** *(overclockée via Nover 3)* | ~220–240 MHz *(132 MHz d'origine)* | ~24 Mo | **20,59 MMAC/s** | **~0,93–1,66 tok/s** |
+| **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(fréquence d'origine)* | **22 Mo** (`23 068 672` o, 0 erreur RAM) | **35,54 MMAC/s** *(262,1M MAC en 7 375 ms)* | **1,10 tok/s** *(FR `/demo` : 47 tok en 42 353 ms)* |
 
-Vitesse brute INT8 : ~20,59 MMAC/s
-
-Taille du modèle : ~9 Mo par langue (quantifié en 8 bits Q8_0, 6 couches, dim=288, vocabulaire de 4 096 tokens)
-
-Vitesse de génération : ~1,0 à 1,66 tokens/sec sur la CX CAS à 132 MHz (tests prévus très vite sur la CX II CAS à 396 MHz, ce qui devrait être environ 3× plus rapide)
+> **Précisions :**
+> - Les résultats précédents sur CX CAS (`20,59 MMAC/s`, `~0,93–1,66 tok/s`) ont été mesurés avec **l'overclocking Nover 3 actif (~220–240 MHz)** et non à 132 MHz d'origine.
+> - **Taille du modèle :** ~8,06 Mo par langue (quantifié `Q8_0` 8 bits, 6 couches, `dim=288`, `hidden_dim=768`, vocabulaire de 4 096 tokens).
+> - **Optimisations `v1.1` :** Préchargement complet de `model_q8.bin.tns` en un bloc RAM contigu au démarrage (avec repli par tenseur ou streaming flash), noyau produit scalaire `INT8` tuilé sur 2 lignes et déroulé 8× avec `SMLABB` ARMv5TE, sortie de `k_scale` hors de la boucle d'attention et compilation `-O3 -marm -mcpu=arm926ej-s -msoft-float -funroll-loops`.
 
 Exemple sur la calculatrice
 
@@ -97,7 +99,7 @@ make clean && make CX2=1   # TI-Nspire CX II / CX II CAS
 cd trainer
 pip install -r requirements.txt
 
-python generate_stem_data.py --lang fr --samples 250000
+python generate_stem_data.py --lang fr --num_samples 250000
 python train_tokenizer.py --lang fr
 python train_stem.py --lang fr
 python export_q8.py --lang fr
@@ -107,9 +109,11 @@ python export_q8.py --lang fr
 
 Prochaines étapes
 
-[ ] Tester et mesurer la version CX2=1 sur une TI-Nspire CX II CAS (396 MHz)
+[x] Tester et mesurer nativement sur une TI-Nspire CX II-T CAS (396 MHz, OS 5.3.0.564 + Ndless 5.3)
 
-[ ] Optimiser la boucle interne matmul() en assembleur ARM / C pour accélérer la génération
+[x] Optimiser la boucle interne `matmul()` (`SMLABB` tuilé 2 lignes, déroulage 8×) et précharger tout le modèle en RAM (`v1.1`)
+
+[ ] Mesurer les gains de vitesse `v1.1` sur CX II-T CAS et CX CAS
 
 [ ] Ajouter la quantification 4 bits (Q4_0) pour faire tenir de plus gros modèles en RAM
 

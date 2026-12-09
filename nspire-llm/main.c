@@ -100,12 +100,24 @@ typedef struct {
     Q8Tensor w3;       /* [hidden_dim, dim] */
 } LayerWeights;
 
+typedef enum {
+    LOAD_MODE_NONE = 0,
+    LOAD_MODE_CONTIGUOUS = 1,
+    LOAD_MODE_PER_TENSOR = 2,
+    LOAD_MODE_STREAMING = 3
+} LoadMode;
+
 typedef struct {
     Q8Header      cfg;
-    Q8Tensor      token_emb; /* [vocab_size, dim] */
-    LayerWeights *layers;    /* [n_layers] */
-    float        *rms_final; /* [dim] */
-    Q8Tensor     *wcls;      /* points to &token_emb if shared, else heap */
+    LoadMode      load_mode;
+    uint8_t      *blob;          /* contiguous whole-model RAM buffer if preloaded */
+    FILE         *stream_fp;     /* open model file handle in LOAD_MODE_STREAMING */
+    long         *layer_offsets; /* [n_layers] byte offsets in stream_fp */
+    int           loaded_layer;  /* currently cached layer index in streaming mode */
+    Q8Tensor      token_emb;     /* [vocab_size, dim] */
+    LayerWeights *layers;        /* [n_layers] in RAM modes, [1] in streaming mode */
+    float        *rms_final;     /* [dim] */
+    Q8Tensor     *wcls;          /* points to &token_emb if shared, else heap */
     Q8Tensor      wcls_own;
 } Model;
 
@@ -154,19 +166,33 @@ static int read_exact(FILE *f, void *dst, size_t bytes) {
     return fread(dst, 1, bytes, f) == bytes;
 }
 
-static int read_q8_tensor(FILE *f, Q8Tensor *t, size_t n_elems) {
+static int alloc_q8_tensor(Q8Tensor *t, size_t n_elems) {
     size_t n_blocks = n_elems / Q8_GROUP_SIZE;
     t->n_elems = n_elems;
     t->q = (int8_t *)malloc(n_elems);
     t->s = (int32_t *)malloc(n_blocks * sizeof(int32_t));
     if (!t->q || !t->s) {
-        return 0;
-    }
-    if (!read_exact(f, t->q, n_elems) ||
-        !read_exact(f, t->s, n_blocks * sizeof(int32_t))) {
+        free(t->q);
+        free(t->s);
+        t->q = NULL;
+        t->s = NULL;
+        t->n_elems = 0;
         return 0;
     }
     return 1;
+}
+
+static int read_q8_into(FILE *f, Q8Tensor *t) {
+    size_t n_blocks = t->n_elems / Q8_GROUP_SIZE;
+    return read_exact(f, t->q, t->n_elems) &&
+           read_exact(f, t->s, n_blocks * sizeof(int32_t));
+}
+
+static int read_q8_tensor(FILE *f, Q8Tensor *t, size_t n_elems) {
+    if (!alloc_q8_tensor(t, n_elems)) {
+        return 0;
+    }
+    return read_q8_into(f, t);
 }
 
 static void free_q8_tensor(Q8Tensor *t) {
@@ -174,32 +200,145 @@ static void free_q8_tensor(Q8Tensor *t) {
     free(t->s);
     t->q = NULL;
     t->s = NULL;
+    t->n_elems = 0;
+}
+
+static void free_layer_weights(LayerWeights *lw) {
+    free(lw->rms_att);
+    free(lw->rms_ffn);
+    lw->rms_att = NULL;
+    lw->rms_ffn = NULL;
+    free_q8_tensor(&lw->wq);
+    free_q8_tensor(&lw->wk);
+    free_q8_tensor(&lw->wv);
+    free_q8_tensor(&lw->wo);
+    free_q8_tensor(&lw->w1);
+    free_q8_tensor(&lw->w2);
+    free_q8_tensor(&lw->w3);
+}
+
+static int alloc_layer_weights(LayerWeights *lw, int dim, int hidden_dim, int kv_dim) {
+    memset(lw, 0, sizeof(*lw));
+    lw->rms_att = (float *)malloc((size_t)dim * sizeof(float));
+    lw->rms_ffn = (float *)malloc((size_t)dim * sizeof(float));
+    if (!lw->rms_att || !lw->rms_ffn ||
+        !alloc_q8_tensor(&lw->wq, (size_t)dim * (size_t)dim) ||
+        !alloc_q8_tensor(&lw->wk, (size_t)kv_dim * (size_t)dim) ||
+        !alloc_q8_tensor(&lw->wv, (size_t)kv_dim * (size_t)dim) ||
+        !alloc_q8_tensor(&lw->wo, (size_t)dim * (size_t)dim) ||
+        !alloc_q8_tensor(&lw->w1, (size_t)hidden_dim * (size_t)dim) ||
+        !alloc_q8_tensor(&lw->w2, (size_t)dim * (size_t)hidden_dim) ||
+        !alloc_q8_tensor(&lw->w3, (size_t)hidden_dim * (size_t)dim)) {
+        free_layer_weights(lw);
+        return 0;
+    }
+    return 1;
+}
+
+static int read_layer_weights_into(FILE *f, LayerWeights *lw,
+                                   int dim, int hidden_dim, int kv_dim) {
+    (void)hidden_dim;
+    (void)kv_dim;
+    return read_exact(f, lw->rms_att, (size_t)dim * sizeof(float)) &&
+           read_exact(f, lw->rms_ffn, (size_t)dim * sizeof(float)) &&
+           read_q8_into(f, &lw->wq) &&
+           read_q8_into(f, &lw->wk) &&
+           read_q8_into(f, &lw->wv) &&
+           read_q8_into(f, &lw->wo) &&
+           read_q8_into(f, &lw->w1) &&
+           read_q8_into(f, &lw->w2) &&
+           read_q8_into(f, &lw->w3);
+}
+
+static size_t q8_tensor_bytes(size_t n_elems) {
+    return n_elems + (n_elems / Q8_GROUP_SIZE) * sizeof(int32_t);
+}
+
+static size_t layer_disk_bytes(int dim, int hidden_dim, int kv_dim) {
+    return 2u * (size_t)dim * sizeof(float) +
+           q8_tensor_bytes((size_t)dim * (size_t)dim) +
+           q8_tensor_bytes((size_t)kv_dim * (size_t)dim) +
+           q8_tensor_bytes((size_t)kv_dim * (size_t)dim) +
+           q8_tensor_bytes((size_t)dim * (size_t)dim) +
+           q8_tensor_bytes((size_t)hidden_dim * (size_t)dim) +
+           q8_tensor_bytes((size_t)dim * (size_t)hidden_dim) +
+           q8_tensor_bytes((size_t)hidden_dim * (size_t)dim);
+}
+
+static size_t expected_model_bytes(const Q8Header *cfg) {
+    int dim = cfg->dim;
+    int hidden_dim = cfg->hidden_dim;
+    int kv_dim = (dim * cfg->n_kv_heads) / cfg->n_heads;
+    size_t total = sizeof(Q8Header);
+    total += q8_tensor_bytes((size_t)cfg->vocab_size * (size_t)dim);
+    total += (size_t)cfg->n_layers * layer_disk_bytes(dim, hidden_dim, kv_dim);
+    total += (size_t)dim * sizeof(float);
+    if (!cfg->shared_weights) {
+        total += q8_tensor_bytes((size_t)cfg->vocab_size * (size_t)dim);
+    }
+    return total;
+}
+
+static void bind_q8_from_blob(uint8_t **ptr, Q8Tensor *t, size_t n_elems) {
+    size_t n_blocks = n_elems / Q8_GROUP_SIZE;
+    t->n_elems = n_elems;
+    t->q = (int8_t *)(*ptr);
+    *ptr += n_elems;
+    t->s = (int32_t *)(*ptr);
+    *ptr += n_blocks * sizeof(int32_t);
+}
+
+static float *bind_f32_from_blob(uint8_t **ptr, size_t n_elems) {
+    float *p = (float *)(*ptr);
+    *ptr += n_elems * sizeof(float);
+    return p;
 }
 
 static void free_model(Model *m) {
-    free_q8_tensor(&m->token_emb);
-    if (m->layers) {
-        for (int l = 0; l < m->cfg.n_layers; l++) {
-            LayerWeights *lw = &m->layers[l];
-            free(lw->rms_att);
-            free(lw->rms_ffn);
-            free_q8_tensor(&lw->wq);
-            free_q8_tensor(&lw->wk);
-            free_q8_tensor(&lw->wv);
-            free_q8_tensor(&lw->wo);
-            free_q8_tensor(&lw->w1);
-            free_q8_tensor(&lw->w2);
-            free_q8_tensor(&lw->w3);
-        }
+    if (m->load_mode == LOAD_MODE_CONTIGUOUS) {
         free(m->layers);
-        m->layers = NULL;
-    }
-    free(m->rms_final);
-    m->rms_final = NULL;
-    if (!m->cfg.shared_weights) {
-        free_q8_tensor(&m->wcls_own);
+        free(m->blob);
+    } else {
+        free_q8_tensor(&m->token_emb);
+        if (m->layers) {
+            int n_alloc = (m->load_mode == LOAD_MODE_STREAMING) ? 1 : m->cfg.n_layers;
+            for (int l = 0; l < n_alloc; l++) {
+                free_layer_weights(&m->layers[l]);
+            }
+            free(m->layers);
+        }
+        free(m->rms_final);
+        if (!m->cfg.shared_weights) {
+            free_q8_tensor(&m->wcls_own);
+        }
+        free(m->layer_offsets);
+        if (m->stream_fp) {
+            fclose(m->stream_fp);
+        }
     }
     memset(m, 0, sizeof(*m));
+}
+
+static int load_stream_layer(Model *m, int l) {
+    if (m->loaded_layer == l) {
+        return 1;
+    }
+    int dim = m->cfg.dim;
+    int hidden_dim = m->cfg.hidden_dim;
+    int kv_dim = (dim * m->cfg.n_kv_heads) / m->cfg.n_heads;
+    if (fseek(m->stream_fp, m->layer_offsets[l], SEEK_SET) != 0 ||
+        !read_layer_weights_into(m->stream_fp, &m->layers[0], dim, hidden_dim, kv_dim)) {
+        return 0;
+    }
+    m->loaded_layer = l;
+    return 1;
+}
+
+static const char *load_mode_name(LoadMode mode) {
+    if (mode == LOAD_MODE_CONTIGUOUS) return "RAM preload";
+    if (mode == LOAD_MODE_PER_TENSOR) return "RAM per-tensor";
+    if (mode == LOAD_MODE_STREAMING)  return "Flash stream";
+    return "Unknown";
 }
 
 static int load_model(const char *path, Model *m) {
@@ -209,75 +348,180 @@ static int load_model(const char *path, Model *m) {
         return 0;
     }
 
-    if (!read_exact(f, &m->cfg, sizeof(Q8Header))) {
+    Q8Header hdr;
+    if (!read_exact(f, &hdr, sizeof(Q8Header))) {
         fclose(f);
         return 0;
     }
-    if (m->cfg.magic != Q8_MAGIC || m->cfg.version != Q8_VERSION ||
-        m->cfg.group_size != Q8_GROUP_SIZE) {
+    if (hdr.magic != Q8_MAGIC || hdr.version != Q8_VERSION ||
+        hdr.group_size != Q8_GROUP_SIZE || hdr.dim <= 0 ||
+        hdr.hidden_dim <= 0 || hdr.n_layers <= 0 || hdr.n_heads <= 0 ||
+        hdr.n_kv_heads <= 0 || hdr.vocab_size <= 0 || hdr.seq_len <= 0 ||
+        (hdr.dim % hdr.n_heads) != 0 || (hdr.n_heads % hdr.n_kv_heads) != 0) {
         fclose(f);
         return 0;
     }
 
-    int dim = m->cfg.dim;
-    int hidden_dim = m->cfg.hidden_dim;
-    int n_layers = m->cfg.n_layers;
-    int kv_dim = (dim * m->cfg.n_kv_heads) / m->cfg.n_heads;
-
-    if (!read_q8_tensor(f, &m->token_emb, (size_t)m->cfg.vocab_size * (size_t)dim)) {
+    int dim = hdr.dim;
+    int hidden_dim = hdr.hidden_dim;
+    int n_layers = hdr.n_layers;
+    int kv_dim = (dim * hdr.n_kv_heads) / hdr.n_heads;
+    if ((dim % Q8_GROUP_SIZE) != 0 || (hidden_dim % Q8_GROUP_SIZE) != 0 ||
+        (kv_dim % Q8_GROUP_SIZE) != 0) {
         fclose(f);
-        free_model(m);
         return 0;
     }
 
-    m->layers = (LayerWeights *)calloc((size_t)n_layers, sizeof(LayerWeights));
-    if (!m->layers) {
+    size_t total_bytes = expected_model_bytes(&hdr);
+    if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
-        free_model(m);
+        return 0;
+    }
+    long file_size = ftell(f);
+    if (file_size < 0 || (size_t)file_size < total_bytes) {
+        fclose(f);
         return 0;
     }
 
-    for (int l = 0; l < n_layers; l++) {
-        LayerWeights *lw = &m->layers[l];
-        lw->rms_att = (float *)malloc((size_t)dim * sizeof(float));
-        lw->rms_ffn = (float *)malloc((size_t)dim * sizeof(float));
-        if (!lw->rms_att || !lw->rms_ffn ||
-            !read_exact(f, lw->rms_att, (size_t)dim * sizeof(float)) ||
-            !read_exact(f, lw->rms_ffn, (size_t)dim * sizeof(float)) ||
-            !read_q8_tensor(f, &lw->wq, (size_t)dim * (size_t)dim) ||
-            !read_q8_tensor(f, &lw->wk, (size_t)kv_dim * (size_t)dim) ||
-            !read_q8_tensor(f, &lw->wv, (size_t)kv_dim * (size_t)dim) ||
-            !read_q8_tensor(f, &lw->wo, (size_t)dim * (size_t)dim) ||
-            !read_q8_tensor(f, &lw->w1, (size_t)hidden_dim * (size_t)dim) ||
-            !read_q8_tensor(f, &lw->w2, (size_t)dim * (size_t)hidden_dim) ||
-            !read_q8_tensor(f, &lw->w3, (size_t)hidden_dim * (size_t)dim)) {
+    /*
+     * 1. Fast path: single contiguous RAM preload (eliminates all per-token
+     *    flash fread/fseek overhead on 22-24 MB CX / CX II heaps).
+     */
+    uint8_t *blob = (uint8_t *)malloc(total_bytes);
+    if (blob != NULL && (((uintptr_t)blob & 3u) == 0u)) {
+        LayerWeights *layers = (LayerWeights *)calloc((size_t)n_layers, sizeof(LayerWeights));
+        if (layers != NULL && fseek(f, 0, SEEK_SET) == 0 &&
+            read_exact(f, blob, total_bytes)) {
             fclose(f);
+            m->cfg = hdr;
+            m->load_mode = LOAD_MODE_CONTIGUOUS;
+            m->blob = blob;
+            m->layers = layers;
+            m->loaded_layer = -1;
+
+            uint8_t *ptr = blob + sizeof(Q8Header);
+            bind_q8_from_blob(&ptr, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim);
+            for (int l = 0; l < n_layers; l++) {
+                LayerWeights *lw = &m->layers[l];
+                lw->rms_att = bind_f32_from_blob(&ptr, (size_t)dim);
+                lw->rms_ffn = bind_f32_from_blob(&ptr, (size_t)dim);
+                bind_q8_from_blob(&ptr, &lw->wq, (size_t)dim * (size_t)dim);
+                bind_q8_from_blob(&ptr, &lw->wk, (size_t)kv_dim * (size_t)dim);
+                bind_q8_from_blob(&ptr, &lw->wv, (size_t)kv_dim * (size_t)dim);
+                bind_q8_from_blob(&ptr, &lw->wo, (size_t)dim * (size_t)dim);
+                bind_q8_from_blob(&ptr, &lw->w1, (size_t)hidden_dim * (size_t)dim);
+                bind_q8_from_blob(&ptr, &lw->w2, (size_t)dim * (size_t)hidden_dim);
+                bind_q8_from_blob(&ptr, &lw->w3, (size_t)hidden_dim * (size_t)dim);
+            }
+            m->rms_final = bind_f32_from_blob(&ptr, (size_t)dim);
+            if (hdr.shared_weights) {
+                m->wcls = &m->token_emb;
+            } else {
+                bind_q8_from_blob(&ptr, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim);
+                m->wcls = &m->wcls_own;
+            }
+            if (m->cfg.seq_len > MAX_SEQ_LEN) {
+                m->cfg.seq_len = MAX_SEQ_LEN;
+            }
+            return 1;
+        }
+        free(layers);
+    }
+    free(blob);
+
+    /*
+     * 2. Fallback: per-tensor RAM allocation (handles fragmented heaps).
+     */
+    if (fseek(f, (long)sizeof(Q8Header), SEEK_SET) == 0) {
+        m->cfg = hdr;
+        m->load_mode = LOAD_MODE_PER_TENSOR;
+        m->loaded_layer = -1;
+        int ok = read_q8_tensor(f, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim);
+        if (ok) {
+            m->layers = (LayerWeights *)calloc((size_t)n_layers, sizeof(LayerWeights));
+            ok = (m->layers != NULL);
+        }
+        for (int l = 0; ok && l < n_layers; l++) {
+            LayerWeights *lw = &m->layers[l];
+            ok = alloc_layer_weights(lw, dim, hidden_dim, kv_dim) &&
+                 read_layer_weights_into(f, lw, dim, hidden_dim, kv_dim);
+        }
+        if (ok) {
+            m->rms_final = (float *)malloc((size_t)dim * sizeof(float));
+            ok = (m->rms_final != NULL) &&
+                 read_exact(f, m->rms_final, (size_t)dim * sizeof(float));
+        }
+        if (ok) {
+            if (hdr.shared_weights) {
+                m->wcls = &m->token_emb;
+            } else {
+                ok = read_q8_tensor(f, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim);
+                m->wcls = &m->wcls_own;
+            }
+        }
+        if (ok) {
+            fclose(f);
+            if (m->cfg.seq_len > MAX_SEQ_LEN) {
+                m->cfg.seq_len = MAX_SEQ_LEN;
+            }
+            return 1;
+        }
+        free_model(m);
+    }
+
+    /*
+     * 3. Emergency fallback: single-layer flash streaming (keeps only one layer
+     *    buffer in RAM and seeks/reads each layer from flash on demand).
+     */
+    if (fseek(f, (long)sizeof(Q8Header), SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+
+    m->cfg = hdr;
+    m->load_mode = LOAD_MODE_STREAMING;
+    m->stream_fp = f;
+    m->loaded_layer = -1;
+
+    if (!read_q8_tensor(f, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim)) {
+        free_model(m);
+        return 0;
+    }
+
+    m->layers = (LayerWeights *)calloc(1, sizeof(LayerWeights));
+    m->layer_offsets = (long *)malloc((size_t)n_layers * sizeof(long));
+    if (!m->layers || !m->layer_offsets ||
+        !alloc_layer_weights(&m->layers[0], dim, hidden_dim, kv_dim)) {
+        free_model(m);
+        return 0;
+    }
+
+    size_t lbytes = layer_disk_bytes(dim, hidden_dim, kv_dim);
+    for (int l = 0; l < n_layers; l++) {
+        long off = ftell(f);
+        if (off < 0 || fseek(f, (long)lbytes, SEEK_CUR) != 0) {
             free_model(m);
             return 0;
         }
+        m->layer_offsets[l] = off;
     }
 
     m->rms_final = (float *)malloc((size_t)dim * sizeof(float));
     if (!m->rms_final || !read_exact(f, m->rms_final, (size_t)dim * sizeof(float))) {
-        fclose(f);
         free_model(m);
         return 0;
     }
 
-    if (m->cfg.shared_weights) {
+    if (hdr.shared_weights) {
         m->wcls = &m->token_emb;
     } else {
-        if (!read_q8_tensor(f, &m->wcls_own, (size_t)m->cfg.vocab_size * (size_t)dim)) {
-            fclose(f);
+        if (!read_q8_tensor(f, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim)) {
             free_model(m);
             return 0;
         }
         m->wcls = &m->wcls_own;
     }
 
-    fclose(f);
-
-    /* Cap sequence length at MAX_SEQ_LEN (256) to keep KV cache < 1 MB. */
     if (m->cfg.seq_len > MAX_SEQ_LEN) {
         m->cfg.seq_len = MAX_SEQ_LEN;
     }
@@ -413,10 +657,25 @@ static void quantize_vec_q8(const float *x, Q8Vec *out, int n) {
 }
 
 /*
+ * Single-cycle ARMv5TE DSP signed 16x16->32 multiply-accumulate (SMLABB).
+ * Since Q8_0 operands stay within [-127, 127], the low 16 bits match int32_t.
+ */
+static inline int32_t smlabb_acc(int32_t acc, int32_t a, int32_t b) {
+#if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
+    __asm__("smlabb %0, %1, %2, %0" : "+r"(acc) : "r"(a), "r"(b));
+    return acc;
+#else
+    return acc + a * b;
+#endif
+}
+
+/*
  * Matrix-vector product: out[d] = W[d, n] * x[n]
- * Zero floating-point operations inside the block and dot-product loops:
- * inner multiply-accumulates use pure int8_t * int8_t -> int32_t (ARMv5TE
- * SMLABB), and block scales are combined in Q16.16 fixed point (int64_t).
+ * Optimized for ARM926EJ-S (-mcpu=arm926ej-s -O3 -funroll-loops):
+ *   - 2-row tiling halves activation vector & scale loads per output pair.
+ *   - 8x unrolled inner block loop uses ARMv5TE SMLABB with dual accumulators
+ *     to avoid 1-cycle result-use pipeline stalls.
+ *   - Block scales are combined into int32_t Q16.16 once per 32-element block.
  */
 __attribute__((noinline))
 static void matmul_q8(float * __restrict out,
@@ -427,8 +686,65 @@ static void matmul_q8(float * __restrict out,
     const int8_t * __restrict xq_base = x->q;
     const int32_t * __restrict xs = x->s;
     const float post_scale = 1.0f / (127.0f * 127.0f * 65536.0f);
+    int r = 0;
 
-    for (int r = 0; r < d; r++) {
+    for (; r + 1 < d; r += 2) {
+        size_t row_off0 = (size_t)r * (size_t)n;
+        size_t row_off1 = row_off0 + (size_t)n;
+        const int8_t * __restrict wq0 = w->q + row_off0;
+        const int8_t * __restrict wq1 = w->q + row_off1;
+        const int32_t * __restrict ws0 = w->s + (row_off0 / Q8_GROUP_SIZE);
+        const int32_t * __restrict ws1 = w->s + (row_off1 / Q8_GROUP_SIZE);
+        int64_t acc0_q16 = 0;
+        int64_t acc1_q16 = 0;
+
+        for (int b = 0; b < n_blocks; b++) {
+            const int8_t * __restrict wb0 = wq0 + b * Q8_GROUP_SIZE;
+            const int8_t * __restrict wb1 = wq1 + b * Q8_GROUP_SIZE;
+            const int8_t * __restrict xb  = xq_base + b * Q8_GROUP_SIZE;
+            int32_t idot0 = 0;
+            int32_t idot1 = 0;
+
+            for (int i = 0; i < Q8_GROUP_SIZE; i += 8) {
+                int32_t x0 = (int32_t)xb[i];
+                int32_t x1 = (int32_t)xb[i + 1];
+                int32_t x2 = (int32_t)xb[i + 2];
+                int32_t x3 = (int32_t)xb[i + 3];
+                idot0 = smlabb_acc(idot0, (int32_t)wb0[i],     x0);
+                idot1 = smlabb_acc(idot1, (int32_t)wb1[i],     x0);
+                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 1], x1);
+                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 1], x1);
+                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 2], x2);
+                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 2], x2);
+                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 3], x3);
+                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 3], x3);
+
+                int32_t x4 = (int32_t)xb[i + 4];
+                int32_t x5 = (int32_t)xb[i + 5];
+                int32_t x6 = (int32_t)xb[i + 6];
+                int32_t x7 = (int32_t)xb[i + 7];
+                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 4], x4);
+                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 4], x4);
+                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 5], x5);
+                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 5], x5);
+                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 6], x6);
+                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 6], x6);
+                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 7], x7);
+                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 7], x7);
+            }
+
+            int64_t xsb = (int64_t)xs[b];
+            int32_t bs0 = (int32_t)(((int64_t)ws0[b] * xsb) >> 16);
+            int32_t bs1 = (int32_t)(((int64_t)ws1[b] * xsb) >> 16);
+            acc0_q16 += (int64_t)idot0 * (int64_t)bs0;
+            acc1_q16 += (int64_t)idot1 * (int64_t)bs1;
+        }
+
+        out[r]     = (float)acc0_q16 * post_scale;
+        out[r + 1] = (float)acc1_q16 * post_scale;
+    }
+
+    for (; r < d; r++) {
         size_t row_off = (size_t)r * (size_t)n;
         const int8_t * __restrict wq = w->q + row_off;
         const int32_t * __restrict ws = w->s + (row_off / Q8_GROUP_SIZE);
@@ -439,15 +755,19 @@ static void matmul_q8(float * __restrict out,
             const int8_t * __restrict xb = xq_base + b * Q8_GROUP_SIZE;
             int32_t idot = 0;
 
-            for (int i = 0; i < Q8_GROUP_SIZE; i += 4) {
-                idot += (int32_t)wb[i]     * (int32_t)xb[i];
-                idot += (int32_t)wb[i + 1] * (int32_t)xb[i + 1];
-                idot += (int32_t)wb[i + 2] * (int32_t)xb[i + 2];
-                idot += (int32_t)wb[i + 3] * (int32_t)xb[i + 3];
+            for (int i = 0; i < Q8_GROUP_SIZE; i += 8) {
+                idot = smlabb_acc(idot, (int32_t)wb[i],     (int32_t)xb[i]);
+                idot = smlabb_acc(idot, (int32_t)wb[i + 1], (int32_t)xb[i + 1]);
+                idot = smlabb_acc(idot, (int32_t)wb[i + 2], (int32_t)xb[i + 2]);
+                idot = smlabb_acc(idot, (int32_t)wb[i + 3], (int32_t)xb[i + 3]);
+                idot = smlabb_acc(idot, (int32_t)wb[i + 4], (int32_t)xb[i + 4]);
+                idot = smlabb_acc(idot, (int32_t)wb[i + 5], (int32_t)xb[i + 5]);
+                idot = smlabb_acc(idot, (int32_t)wb[i + 6], (int32_t)xb[i + 6]);
+                idot = smlabb_acc(idot, (int32_t)wb[i + 7], (int32_t)xb[i + 7]);
             }
 
-            int64_t block_scale = ((int64_t)ws[b] * (int64_t)xs[b]) >> 16;
-            acc_q16 += (int64_t)idot * block_scale;
+            int32_t bs = (int32_t)(((int64_t)ws[b] * (int64_t)xs[b]) >> 16);
+            acc_q16 += (int64_t)idot * (int64_t)bs;
         }
 
         out[r] = (float)acc_q16 * post_scale;
@@ -528,7 +848,15 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
     const float *rope_sin = s->rope_sin + (size_t)pos * (size_t)half_head;
 
     for (int l = 0; l < p->n_layers; l++) {
-        LayerWeights *lw = &m->layers[l];
+        LayerWeights *lw;
+        if (m->load_mode == LOAD_MODE_STREAMING) {
+            if (!load_stream_layer(m, l)) {
+                return s->logits;
+            }
+            lw = &m->layers[0];
+        } else {
+            lw = &m->layers[l];
+        }
 
         /* Attention RMSNorm */
         rmsnorm(s->xb, s->x, lw->rms_att, dim);
@@ -573,9 +901,9 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
                 float k_scale = s->key_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
                 float score = 0.0f;
                 for (int i = 0; i < head_size; i++) {
-                    score += q[i] * ((float)k_t[i] * k_scale);
+                    score += q[i] * (float)k_t[i];
                 }
-                att[t] = score * inv_sqrt_head;
+                att[t] = score * (k_scale * inv_sqrt_head);
             }
 
             softmax(att, pos + 1);
@@ -1437,10 +1765,10 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
         nio_fflush(csl);
         return 0;
     }
-    nio_printf("Model: dim=%ld L=%ld H=%ld V=%ld seq=%ld\n",
+    nio_printf("Model: dim=%ld L=%ld H=%ld V=%ld seq=%ld [%s]\n",
                (long)m->cfg.dim, (long)m->cfg.n_layers,
                (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
-               (long)m->cfg.seq_len);
+               (long)m->cfg.seq_len, load_mode_name(m->load_mode));
 
     nio_printf("Loading [%s] %s...\n", lang_code(lang), tpath);
     nio_fflush(csl);
@@ -1539,8 +1867,8 @@ int main(void) {
     }
     nio_set_default(&console);
 
-    nio_printf("Step 5B: Dual-Lang Q8_0 STEM LLM + <calc>\n");
-    nio_printf("==========================================\n");
+    nio_printf("nAI v1.1: Dual-Lang Q8_0 STEM LLM + <calc>\n");
+    nio_printf("===========================================\n");
 
     if (!select_startup_language(&console, &active_lang)) {
         exit_pause(&console);

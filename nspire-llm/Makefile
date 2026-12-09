@@ -9,7 +9,7 @@ LD        = nspire-ld
 GENZEHN   = genzehn
 MAKEPRG   = make-prg
 
-GCCFLAGS  = -Wall -Wextra -O3 -marm -march=armv5te
+GCCFLAGS  = -Wall -Wextra -O3 -marm -mcpu=arm926ej-s -msoft-float -funroll-loops
 LDFLAGS   = -lnspireio -lm -Wl,--no-warn-rwx-segments
 ZEHNFLAGS = --name "$(EXE)"
 

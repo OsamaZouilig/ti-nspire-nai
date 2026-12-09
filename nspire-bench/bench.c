@@ -20,22 +20,89 @@
 #define TOTAL_MACS    ((uint64_t)BENCH_ITERS * MAT_ROWS * MAT_COLS)
 
 /*
+ * Single-cycle ARMv5TE DSP signed 16x16->32 multiply-accumulate (SMLABB).
+ */
+static inline int32_t smlabb_acc(int32_t acc, int32_t a, int32_t b) {
+#if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
+    __asm__("smlabb %0, %1, %2, %0" : "+r"(acc) : "r"(a), "r"(b));
+    return acc;
+#else
+    return acc + a * b;
+#endif
+}
+
+/*
  * Pure-integer INT8 matrix-vector multiplication kernel: int8 * int8 -> int32.
- * Marked noinline so the 1,000-iteration loop measures a realistic callable
- * GEMV kernel rather than folding across outer iterations.
+ * Optimized for ARM926EJ-S (-mcpu=arm926ej-s -O3 -funroll-loops):
+ *   - 2-row tiling halves activation vector loads per output pair.
+ *   - 8x unrolled inner loop uses ARMv5TE SMLABB with dual accumulators.
  */
 __attribute__((noinline))
 static int32_t matvec_int8(const int8_t * __restrict W,
                            const int8_t * __restrict x,
                            int rows, int cols) {
     int32_t total = 0;
+    int r = 0;
 
-    for (int r = 0; r < rows; r++) {
-        const int8_t *w_row = W + (size_t)r * (size_t)cols;
+    for (; r + 1 < rows; r += 2) {
+        const int8_t * __restrict w_row0 = W + (size_t)r * (size_t)cols;
+        const int8_t * __restrict w_row1 = w_row0 + (size_t)cols;
+        int32_t acc0 = 0;
+        int32_t acc1 = 0;
+        int c = 0;
+
+        for (; c + 7 < cols; c += 8) {
+            int32_t x0 = (int32_t)x[c];
+            int32_t x1 = (int32_t)x[c + 1];
+            int32_t x2 = (int32_t)x[c + 2];
+            int32_t x3 = (int32_t)x[c + 3];
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c],     x0);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c],     x0);
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c + 1], x1);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c + 1], x1);
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c + 2], x2);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c + 2], x2);
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c + 3], x3);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c + 3], x3);
+
+            int32_t x4 = (int32_t)x[c + 4];
+            int32_t x5 = (int32_t)x[c + 5];
+            int32_t x6 = (int32_t)x[c + 6];
+            int32_t x7 = (int32_t)x[c + 7];
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c + 4], x4);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c + 4], x4);
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c + 5], x5);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c + 5], x5);
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c + 6], x6);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c + 6], x6);
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c + 7], x7);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c + 7], x7);
+        }
+        for (; c < cols; c++) {
+            int32_t xv = (int32_t)x[c];
+            acc0 = smlabb_acc(acc0, (int32_t)w_row0[c], xv);
+            acc1 = smlabb_acc(acc1, (int32_t)w_row1[c], xv);
+        }
+        total += acc0 + acc1;
+    }
+
+    for (; r < rows; r++) {
+        const int8_t * __restrict w_row = W + (size_t)r * (size_t)cols;
         int32_t acc = 0;
+        int c = 0;
 
-        for (int c = 0; c < cols; c++) {
-            acc += (int32_t)w_row[c] * (int32_t)x[c];
+        for (; c + 7 < cols; c += 8) {
+            acc = smlabb_acc(acc, (int32_t)w_row[c],     (int32_t)x[c]);
+            acc = smlabb_acc(acc, (int32_t)w_row[c + 1], (int32_t)x[c + 1]);
+            acc = smlabb_acc(acc, (int32_t)w_row[c + 2], (int32_t)x[c + 2]);
+            acc = smlabb_acc(acc, (int32_t)w_row[c + 3], (int32_t)x[c + 3]);
+            acc = smlabb_acc(acc, (int32_t)w_row[c + 4], (int32_t)x[c + 4]);
+            acc = smlabb_acc(acc, (int32_t)w_row[c + 5], (int32_t)x[c + 5]);
+            acc = smlabb_acc(acc, (int32_t)w_row[c + 6], (int32_t)x[c + 6]);
+            acc = smlabb_acc(acc, (int32_t)w_row[c + 7], (int32_t)x[c + 7]);
+        }
+        for (; c < cols; c++) {
+            acc = smlabb_acc(acc, (int32_t)w_row[c], (int32_t)x[c]);
         }
         total += acc;
     }
@@ -51,8 +118,8 @@ int main(void) {
     }
     nio_set_default(&console);
 
-    nio_printf("Step 2: SDRAM Ceiling & INT8 MatMul Bench\n");
-    nio_printf("=========================================\n\n");
+    nio_printf("nspire-bench v1.1: SDRAM Ceiling & INT8 MatMul\n");
+    nio_printf("================================================\n\n");
 
     /* 1. Probe largest contiguous heap block from 54 MB down to 16 MB. */
     uint8_t *buf = NULL;
