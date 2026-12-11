@@ -1,4 +1,4 @@
-English | Français
+[English](README.md) | Français
 
 nAI — IA STEM hors-ligne pour calculatrices TI-Nspire
 

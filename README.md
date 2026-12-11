@@ -1,3 +1,5 @@
+English | [Français](README.fr.md)
+
 nAI — Offline STEM AI for TI-Nspire Calculators
 
 Transparency Note: About 99% of the C engine and Python training code in this repo was written with Gemini and Antigravity—my role was directing the architecture, setting up the hardware/Linux build environment, flashing builds, and doing all the real-world testing and debugging on the physical calculator.
