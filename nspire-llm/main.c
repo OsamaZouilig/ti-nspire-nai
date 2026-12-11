@@ -39,19 +39,37 @@
 #define Q8_GROUP_SIZE   32
 
 #define MAX_SEQ_LEN     256
-#define MAX_GEN_TOKENS  96
+#define MAX_GEN_TOKENS  128
 #define DEMO_PROMPT_EN \
     "Q: A 12V source feeds a 470 ohm and 1000 ohm resistor in series. Find the current.\nA:"
 #define DEMO_PROMPT_FR \
     "Q: Une source de 12V alimente deux resistances de 470 ohm et 1000 ohm en serie. Calcule le courant.\nA:"
 #define DEMO_PROMPT_LEGACY "Once upon a time"
+#define DEMO_PROMPT_V12 "<|user|>R = 100 ohms, I = 1 amp, V = ?<|assistant|>"
 
 #define CALC_MAX_EXPR   64
 #define CALC_OPEN_TAG   "<calc>"
 #define CALC_CLOSE_TAG  "</calc>"
 #define BOS_ID          1
 #define EOS_ID          2
+#define USER_TAG_ID     4
+#define ASSISTANT_TAG_ID 5
+#define SYSTEM_TAG_ID   6
 #define EOS_TOKEN_TEXT  "<|endoftext|>"
+
+#if defined(NSPIRE_CX2) && (NSPIRE_CX2 == 1)
+#define BUILD_TARGET_TAG "CX2"
+#elif defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)
+#define BUILD_TARGET_TAG "CX"
+#else
+#define BUILD_TARGET_TAG "HOST"
+#endif
+
+#if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
+#define BUILD_KERNEL_TAG "SMLABB"
+#else
+#define BUILD_KERNEL_TAG "C"
+#endif
 
 /* SP804 Dual-Timer 1 (32,768 Hz crystal clock on CX & CX II) */
 #define TIMER1_LOAD     (*(volatile uint32_t *)0x900D0000)
@@ -156,6 +174,8 @@ typedef struct {
     char       *merge_buf;    /* reusable BPE merge scratch (zero-leak prompt loop) */
     size_t      merge_buf_cap;
     unsigned char byte_pieces[512]; /* single-byte fallback strings */
+    int         byte_to_id[256]; /* O(1) raw-byte lookup for Byte-Level BPE */
+    int         is_chat_v12;     /* 1 if V=4096 Byte-Level BPE with <|user|>/<|assistant|> */
 } Tokenizer;
 
 /* =========================================================================
@@ -657,24 +677,124 @@ static void quantize_vec_q8(const float *x, Q8Vec *out, int n) {
 }
 
 /*
- * Single-cycle ARMv5TE DSP signed 16x16->32 multiply-accumulate (SMLABB).
- * Since Q8_0 operands stay within [-127, 127], the low 16 bits match int32_t.
+ * Zero-spill ARMv5TE DSP signed 16x16->32 multiply-accumulate (SMLABB)
+ * 32-element block kernels: 8 iterations x 4 elements = 32 MACs per row,
+ * using 10 registers in 2-row mode and 7 registers in 1-row mode so GCC
+ * never spills inside the inner loop.
  */
-static inline int32_t smlabb_acc(int32_t acc, int32_t a, int32_t b) {
+static inline void dot32_2row_q8(const int8_t **wb0_p, const int8_t **wb1_p,
+                                 const int8_t **xb_p,
+                                 int32_t *out0, int32_t *out1) {
 #if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
-    __asm__("smlabb %0, %1, %2, %0" : "+r"(acc) : "r"(a), "r"(b));
+    const int8_t *wb0 = *wb0_p;
+    const int8_t *wb1 = *wb1_p;
+    const int8_t *xb  = *xb_p;
+    int32_t acc0 = 0, acc1 = 0;
+    int32_t cnt = 8; /* 8 iterations * 4 elements = 32 elements */
+    int32_t x0, x1, w0, w1;
+    __asm__ volatile (
+        "1:\n\t"
+        "ldrsb %[x0], [%[xb]], #1\n\t"
+        "ldrsb %[w0], [%[wb0]], #1\n\t"
+        "ldrsb %[w1], [%[wb1]], #1\n\t"
+        "ldrsb %[x1], [%[xb]], #1\n\t"
+        "smlabb %[acc0], %[w0], %[x0], %[acc0]\n\t"
+        "ldrsb %[w0], [%[wb0]], #1\n\t"
+        "smlabb %[acc1], %[w1], %[x0], %[acc1]\n\t"
+        "ldrsb %[w1], [%[wb1]], #1\n\t"
+        "smlabb %[acc0], %[w0], %[x1], %[acc0]\n\t"
+        "ldrsb %[x0], [%[xb]], #1\n\t"
+        "smlabb %[acc1], %[w1], %[x1], %[acc1]\n\t"
+        "ldrsb %[w0], [%[wb0]], #1\n\t"
+        "ldrsb %[w1], [%[wb1]], #1\n\t"
+        "ldrsb %[x1], [%[xb]], #1\n\t"
+        "smlabb %[acc0], %[w0], %[x0], %[acc0]\n\t"
+        "ldrsb %[w0], [%[wb0]], #1\n\t"
+        "smlabb %[acc1], %[w1], %[x0], %[acc1]\n\t"
+        "ldrsb %[w1], [%[wb1]], #1\n\t"
+        "subs %[cnt], %[cnt], #1\n\t"
+        "smlabb %[acc0], %[w0], %[x1], %[acc0]\n\t"
+        "smlabb %[acc1], %[w1], %[x1], %[acc1]\n\t"
+        "bne 1b\n\t"
+        : [wb0] "+r" (wb0), [wb1] "+r" (wb1), [xb] "+r" (xb),
+          [acc0] "+r" (acc0), [acc1] "+r" (acc1), [cnt] "+r" (cnt),
+          [x0] "=&r" (x0), [x1] "=&r" (x1), [w0] "=&r" (w0), [w1] "=&r" (w1)
+        :
+        : "cc", "memory"
+    );
+    *wb0_p = wb0;
+    *wb1_p = wb1;
+    *xb_p  = xb;
+    *out0  = acc0;
+    *out1  = acc1;
+#else
+    const int8_t *wb0 = *wb0_p;
+    const int8_t *wb1 = *wb1_p;
+    const int8_t *xb  = *xb_p;
+    int32_t acc0 = 0, acc1 = 0;
+    for (int i = 0; i < Q8_GROUP_SIZE; i++) {
+        int32_t xv = (int32_t)xb[i];
+        acc0 += (int32_t)wb0[i] * xv;
+        acc1 += (int32_t)wb1[i] * xv;
+    }
+    *wb0_p = wb0 + Q8_GROUP_SIZE;
+    *wb1_p = wb1 + Q8_GROUP_SIZE;
+    *xb_p  = xb + Q8_GROUP_SIZE;
+    *out0  = acc0;
+    *out1  = acc1;
+#endif
+}
+
+static inline int32_t dot32_1row_q8(const int8_t **wb_p, const int8_t **xb_p) {
+#if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
+    const int8_t *wb = *wb_p;
+    const int8_t *xb = *xb_p;
+    int32_t acc = 0;
+    int32_t cnt = 8; /* 8 iterations * 4 elements = 32 elements */
+    int32_t x0, x1, w0;
+    __asm__ volatile (
+        "1:\n\t"
+        "ldrsb %[x0], [%[xb]], #1\n\t"
+        "ldrsb %[w0], [%[wb]], #1\n\t"
+        "ldrsb %[x1], [%[xb]], #1\n\t"
+        "smlabb %[acc], %[w0], %[x0], %[acc]\n\t"
+        "ldrsb %[w0], [%[wb]], #1\n\t"
+        "ldrsb %[x0], [%[xb]], #1\n\t"
+        "smlabb %[acc], %[w0], %[x1], %[acc]\n\t"
+        "ldrsb %[w0], [%[wb]], #1\n\t"
+        "ldrsb %[x1], [%[xb]], #1\n\t"
+        "smlabb %[acc], %[w0], %[x0], %[acc]\n\t"
+        "ldrsb %[w0], [%[wb]], #1\n\t"
+        "subs %[cnt], %[cnt], #1\n\t"
+        "smlabb %[acc], %[w0], %[x1], %[acc]\n\t"
+        "bne 1b\n\t"
+        : [wb] "+r" (wb), [xb] "+r" (xb),
+          [acc] "+r" (acc), [cnt] "+r" (cnt),
+          [x0] "=&r" (x0), [x1] "=&r" (x1), [w0] "=&r" (w0)
+        :
+        : "cc", "memory"
+    );
+    *wb_p = wb;
+    *xb_p = xb;
     return acc;
 #else
-    return acc + a * b;
+    const int8_t *wb = *wb_p;
+    const int8_t *xb = *xb_p;
+    int32_t acc = 0;
+    for (int i = 0; i < Q8_GROUP_SIZE; i++) {
+        acc += (int32_t)wb[i] * (int32_t)xb[i];
+    }
+    *wb_p = wb + Q8_GROUP_SIZE;
+    *xb_p = xb + Q8_GROUP_SIZE;
+    return acc;
 #endif
 }
 
 /*
  * Matrix-vector product: out[d] = W[d, n] * x[n]
- * Optimized for ARM926EJ-S (-mcpu=arm926ej-s -O3 -funroll-loops):
+ * Optimized for ARM926EJ-S (-mcpu=arm926ej-s -O3):
  *   - 2-row tiling halves activation vector & scale loads per output pair.
- *   - 8x unrolled inner block loop uses ARMv5TE SMLABB with dual accumulators
- *     to avoid 1-cycle result-use pipeline stalls.
+ *   - Zero-spill inline ARMv5TE SMLABB loops avoid register pressure.
  *   - Block scales are combined into int32_t Q16.16 once per 32-element block.
  */
 __attribute__((noinline))
@@ -691,47 +811,18 @@ static void matmul_q8(float * __restrict out,
     for (; r + 1 < d; r += 2) {
         size_t row_off0 = (size_t)r * (size_t)n;
         size_t row_off1 = row_off0 + (size_t)n;
-        const int8_t * __restrict wq0 = w->q + row_off0;
-        const int8_t * __restrict wq1 = w->q + row_off1;
+        const int8_t *wb0 = w->q + row_off0;
+        const int8_t *wb1 = w->q + row_off1;
+        const int8_t *xb  = xq_base;
         const int32_t * __restrict ws0 = w->s + (row_off0 / Q8_GROUP_SIZE);
         const int32_t * __restrict ws1 = w->s + (row_off1 / Q8_GROUP_SIZE);
         int64_t acc0_q16 = 0;
         int64_t acc1_q16 = 0;
 
         for (int b = 0; b < n_blocks; b++) {
-            const int8_t * __restrict wb0 = wq0 + b * Q8_GROUP_SIZE;
-            const int8_t * __restrict wb1 = wq1 + b * Q8_GROUP_SIZE;
-            const int8_t * __restrict xb  = xq_base + b * Q8_GROUP_SIZE;
             int32_t idot0 = 0;
             int32_t idot1 = 0;
-
-            for (int i = 0; i < Q8_GROUP_SIZE; i += 8) {
-                int32_t x0 = (int32_t)xb[i];
-                int32_t x1 = (int32_t)xb[i + 1];
-                int32_t x2 = (int32_t)xb[i + 2];
-                int32_t x3 = (int32_t)xb[i + 3];
-                idot0 = smlabb_acc(idot0, (int32_t)wb0[i],     x0);
-                idot1 = smlabb_acc(idot1, (int32_t)wb1[i],     x0);
-                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 1], x1);
-                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 1], x1);
-                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 2], x2);
-                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 2], x2);
-                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 3], x3);
-                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 3], x3);
-
-                int32_t x4 = (int32_t)xb[i + 4];
-                int32_t x5 = (int32_t)xb[i + 5];
-                int32_t x6 = (int32_t)xb[i + 6];
-                int32_t x7 = (int32_t)xb[i + 7];
-                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 4], x4);
-                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 4], x4);
-                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 5], x5);
-                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 5], x5);
-                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 6], x6);
-                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 6], x6);
-                idot0 = smlabb_acc(idot0, (int32_t)wb0[i + 7], x7);
-                idot1 = smlabb_acc(idot1, (int32_t)wb1[i + 7], x7);
-            }
+            dot32_2row_q8(&wb0, &wb1, &xb, &idot0, &idot1);
 
             int64_t xsb = (int64_t)xs[b];
             int32_t bs0 = (int32_t)(((int64_t)ws0[b] * xsb) >> 16);
@@ -746,26 +837,13 @@ static void matmul_q8(float * __restrict out,
 
     for (; r < d; r++) {
         size_t row_off = (size_t)r * (size_t)n;
-        const int8_t * __restrict wq = w->q + row_off;
+        const int8_t *wb = w->q + row_off;
+        const int8_t *xb = xq_base;
         const int32_t * __restrict ws = w->s + (row_off / Q8_GROUP_SIZE);
         int64_t acc_q16 = 0;
 
         for (int b = 0; b < n_blocks; b++) {
-            const int8_t * __restrict wb = wq + b * Q8_GROUP_SIZE;
-            const int8_t * __restrict xb = xq_base + b * Q8_GROUP_SIZE;
-            int32_t idot = 0;
-
-            for (int i = 0; i < Q8_GROUP_SIZE; i += 8) {
-                idot = smlabb_acc(idot, (int32_t)wb[i],     (int32_t)xb[i]);
-                idot = smlabb_acc(idot, (int32_t)wb[i + 1], (int32_t)xb[i + 1]);
-                idot = smlabb_acc(idot, (int32_t)wb[i + 2], (int32_t)xb[i + 2]);
-                idot = smlabb_acc(idot, (int32_t)wb[i + 3], (int32_t)xb[i + 3]);
-                idot = smlabb_acc(idot, (int32_t)wb[i + 4], (int32_t)xb[i + 4]);
-                idot = smlabb_acc(idot, (int32_t)wb[i + 5], (int32_t)xb[i + 5]);
-                idot = smlabb_acc(idot, (int32_t)wb[i + 6], (int32_t)xb[i + 6]);
-                idot = smlabb_acc(idot, (int32_t)wb[i + 7], (int32_t)xb[i + 7]);
-            }
-
+            int32_t idot = dot32_1row_q8(&wb, &xb);
             int32_t bs = (int32_t)(((int64_t)ws[b] * (int64_t)xs[b]) >> 16);
             acc_q16 += (int64_t)idot * (int64_t)bs;
         }
@@ -997,6 +1075,7 @@ static int load_tokenizer(const char *path, Tokenizer *t, int vocab_size) {
     for (int i = 0; i < 256; i++) {
         t->byte_pieces[i * 2] = (unsigned char)i;
         t->byte_pieces[i * 2 + 1] = '\0';
+        t->byte_to_id[i] = -1;
     }
 
     FILE *f = fopen(path, "rb");
@@ -1053,6 +1132,24 @@ static int load_tokenizer(const char *path, Tokenizer *t, int vocab_size) {
     fclose(f);
 
     qsort(t->sorted_vocab, (size_t)vocab_size, sizeof(TokenIndex), compare_tokens);
+
+    if (vocab_size > 8 &&
+        strcmp(t->vocab[USER_TAG_ID], "<|user|>") == 0 &&
+        strcmp(t->vocab[ASSISTANT_TAG_ID], "<|assistant|>") == 0 &&
+        strcmp(t->vocab[7], CALC_OPEN_TAG) == 0 &&
+        strcmp(t->vocab[8], CALC_CLOSE_TAG) == 0) {
+        t->is_chat_v12 = 1;
+    }
+    for (int i = 0; i < vocab_size; i++) {
+        if (t->vocab[i][0] != '\0' && t->vocab[i][1] == '\0') {
+            unsigned char b = (unsigned char)t->vocab[i][0];
+            if (t->byte_to_id[b] == -1) {
+                t->byte_to_id[b] = i;
+            }
+        } else if (strcmp(t->vocab[i], "<0x00>") == 0 && t->byte_to_id[0] == -1) {
+            t->byte_to_id[0] = i;
+        }
+    }
     return 1;
 }
 
@@ -1078,7 +1175,7 @@ static int parse_hex_byte(const char *s, unsigned char *out) {
 
 static const char *decode_token(const Tokenizer *t, int prev_token, int token) {
     const char *piece = t->vocab[token];
-    if (prev_token == 1 && piece[0] == ' ') {
+    if (!t->is_chat_v12 && prev_token == 1 && piece[0] == ' ') {
         piece++;
     }
     unsigned char byte_val = 0;
@@ -1138,36 +1235,61 @@ static int encode_text(const Tokenizer *t, const char *text, int bos,
     char *str_buf = t->merge_buf;
     size_t buf_len = t->merge_buf_cap;
 
-    if (add_dummy_prefix && text[0] != '\0') {
-        int dummy = str_lookup(" ", t->sorted_vocab, t->vocab_size);
-        if (dummy != -1 && n_tokens < max_tokens) {
-            tokens[n_tokens++] = dummy;
-        }
-    }
-
-    size_t str_len = 0;
-    for (const char *c = text; *c != '\0'; c++) {
-        if (((unsigned char)*c & 0xC0) != 0x80) {
-            str_len = 0;
-        }
-        if (str_len + 2 <= buf_len) {
-            str_buf[str_len++] = *c;
-            str_buf[str_len] = '\0';
-        }
-
-        if (((unsigned char)*(c + 1) & 0xC0) == 0x80 && str_len < 4) {
-            continue;
-        }
-
-        int id = str_lookup(str_buf, t->sorted_vocab, t->vocab_size);
-        if (id != -1 && n_tokens < max_tokens) {
-            tokens[n_tokens++] = id;
-        } else {
-            for (size_t i = 0; i < str_len && n_tokens < max_tokens; i++) {
-                tokens[n_tokens++] = (unsigned char)str_buf[i] + 3;
+    if (t->is_chat_v12) {
+        const char *c = text;
+        while (*c != '\0' && n_tokens < max_tokens) {
+            int matched = 0;
+            for (int sid = 0; sid <= 8; sid++) {
+                const char *sp = t->vocab[sid];
+                size_t slen = strlen(sp);
+                if (slen > 0 && strncmp(c, sp, slen) == 0) {
+                    tokens[n_tokens++] = sid;
+                    c += slen;
+                    matched = 1;
+                    break;
+                }
+            }
+            if (!matched) {
+                unsigned char b = (unsigned char)*c;
+                int bid = t->byte_to_id[b];
+                if (bid != -1) {
+                    tokens[n_tokens++] = bid;
+                }
+                c++;
             }
         }
-        str_len = 0;
+    } else {
+        if (add_dummy_prefix && text[0] != '\0') {
+            int dummy = str_lookup(" ", t->sorted_vocab, t->vocab_size);
+            if (dummy != -1 && n_tokens < max_tokens) {
+                tokens[n_tokens++] = dummy;
+            }
+        }
+
+        size_t str_len = 0;
+        for (const char *c = text; *c != '\0'; c++) {
+            if (((unsigned char)*c & 0xC0) != 0x80) {
+                str_len = 0;
+            }
+            if (str_len + 2 <= buf_len) {
+                str_buf[str_len++] = *c;
+                str_buf[str_len] = '\0';
+            }
+
+            if (((unsigned char)*(c + 1) & 0xC0) == 0x80 && str_len < 4) {
+                continue;
+            }
+
+            int id = str_lookup(str_buf, t->sorted_vocab, t->vocab_size);
+            if (id != -1 && n_tokens < max_tokens) {
+                tokens[n_tokens++] = id;
+            } else {
+                for (size_t i = 0; i < str_len && n_tokens < max_tokens; i++) {
+                    tokens[n_tokens++] = (unsigned char)str_buf[i] + 3;
+                }
+            }
+            str_len = 0;
+        }
     }
 
     /* Greedy BPE merges */
@@ -1177,6 +1299,9 @@ static int encode_text(const Tokenizer *t, const char *text, int bos,
         int best_idx = -1;
 
         for (int i = 0; i < n_tokens - 1; i++) {
+            if (t->is_chat_v12 && (tokens[i] <= 8 || tokens[i + 1] <= 8)) {
+                continue;
+            }
             snprintf(str_buf, buf_len, "%s%s",
                      t->vocab[tokens[i]], t->vocab[tokens[i + 1]]);
             int id = str_lookup(str_buf, t->sorted_vocab, t->vocab_size);
@@ -1412,11 +1537,18 @@ static int is_stop_token(const Tokenizer *tok, int token_id) {
     if (token_id == BOS_ID || token_id == EOS_ID) {
         return 1;
     }
-    return strstr(tok->vocab[token_id], EOS_TOKEN_TEXT) != NULL;
+    if (tok->is_chat_v12 &&
+        (token_id == USER_TAG_ID || token_id == ASSISTANT_TAG_ID || token_id == SYSTEM_TAG_ID)) {
+        return 1;
+    }
+    return strstr(tok->vocab[token_id], EOS_TOKEN_TEXT) != NULL ||
+           strcmp(tok->vocab[token_id], "<eos>") == 0;
 }
 
 static int is_stop_piece(const char *piece) {
     return strstr(piece, EOS_TOKEN_TEXT) != NULL ||
+           strstr(piece, "<eos>") != NULL ||
+           strstr(piece, "<|user|>") != NULL ||
            strstr(piece, "\nQ:") != NULL;
 }
 
@@ -1514,7 +1646,8 @@ static float *resolve_and_inject_calc(Model *m, RunState *s, const Tokenizer *to
 static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                            nio_console *csl, const char *prompt) {
     int prompt_tokens[MAX_SEQ_LEN];
-    int num_prompt = encode_text(tok, prompt, 1, 1, prompt_tokens, MAX_SEQ_LEN - 1);
+    int num_prompt = encode_text(tok, prompt, 1, tok->is_chat_v12 ? 0 : 1,
+                                 prompt_tokens, MAX_SEQ_LEN - 1);
     if (num_prompt <= 0) {
         return;
     }
@@ -1636,12 +1769,16 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     }
     uint64_t elapsed_ms = ((uint64_t)elapsed_ticks * 1000ULL) / TIMER1_HZ;
     uint64_t tok_s_x100 = ((uint64_t)gen_count * TIMER1_HZ * 100ULL) / (uint64_t)elapsed_ticks;
+    uint64_t tot_tok = (uint64_t)(num_prompt + gen_count);
+    uint64_t tot_s_x100 = (tot_tok * TIMER1_HZ * 100ULL) / (uint64_t)elapsed_ticks;
 
-    nio_printf("\n[%s%d tok in %lu ms (%lu.%02lu tok/s)]\n",
+    nio_printf("\n[%s%d gen (+%d in) in %lu ms | %lu.%02lu gen, %lu.%02lu tot tok/s]\n",
                aborted ? "aborted, " : "",
-               gen_count, (unsigned long)elapsed_ms,
+               gen_count, num_prompt, (unsigned long)elapsed_ms,
                (unsigned long)(tok_s_x100 / 100ULL),
-               (unsigned long)(tok_s_x100 % 100ULL));
+               (unsigned long)(tok_s_x100 % 100ULL),
+               (unsigned long)(tot_s_x100 / 100ULL),
+               (unsigned long)(tot_s_x100 % 100ULL));
     nio_fflush(csl);
 }
 
@@ -1736,7 +1873,7 @@ static void get_lang_paths(LangPack lang, const char **model_path, const char **
 static const char *lang_code(LangPack lang) {
     if (lang == LANG_EN) return "EN";
     if (lang == LANG_FR) return "FR";
-    return "LEGACY";
+    return "ROOT";
 }
 
 static const char *lang_demo_prompt(LangPack lang) {
@@ -1778,6 +1915,8 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
         free_model(m);
         return 0;
     }
+    nio_printf("Tokenizer: V=%ld [%s]\n",
+               (long)tok->vocab_size, tok->is_chat_v12 ? "v1.2 chat" : "legacy");
 
     if (!alloc_run_state(s, &m->cfg)) {
         nio_printf("ERROR: Out of memory allocating RunState!\n");
@@ -1838,7 +1977,12 @@ static int select_startup_language(nio_console *csl, LangPack *out_lang) {
     return 0;
 }
 
-static void format_stem_prompt(LangPack lang, const char *input, char *out, size_t cap) {
+static void format_stem_prompt(LangPack lang, const Tokenizer *tok,
+                               const char *input, char *out, size_t cap) {
+    if (tok->is_chat_v12) {
+        snprintf(out, cap, "<|user|>%s<|assistant|>", input);
+        return;
+    }
     if (lang == LANG_LEGACY) {
         snprintf(out, cap, "%s", input);
         return;
@@ -1867,7 +2011,8 @@ int main(void) {
     }
     nio_set_default(&console);
 
-    nio_printf("nAI v1.1: Dual-Lang Q8_0 STEM LLM + <calc>\n");
+    nio_printf("nAI v1.2: Offline STEM LLM + <calc> [%s %s]\n",
+               BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
     nio_printf("===========================================\n");
 
     if (!select_startup_language(&console, &active_lang)) {
@@ -1885,11 +2030,11 @@ int main(void) {
     nio_fflush(&console);
 
     char prompt_buf[192];
-    char formatted_prompt[208];
+    char formatted_prompt[224];
     for (;;) {
         wait_no_key_pressed();
         if (active_lang == LANG_LEGACY) {
-            nio_printf("\n> ");
+            nio_printf(tok.is_chat_v12 ? "\n[v1.2]> " : "\n> ");
         } else {
             nio_printf("\n[%s]> ", lang_code(active_lang));
         }
@@ -1952,7 +2097,8 @@ int main(void) {
                 }
             }
         } else if (strcmp(cmd, "/demo") == 0) {
-            run_generation(&model, &state, &tok, &console, lang_demo_prompt(active_lang));
+            const char *demo_p = tok.is_chat_v12 ? DEMO_PROMPT_V12 : lang_demo_prompt(active_lang);
+            run_generation(&model, &state, &tok, &console, demo_p);
         } else if (strncmp(cmd, "/calc", 5) == 0 &&
                    (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
             char *expr = trim_whitespace(cmd + 5);
@@ -1963,7 +2109,7 @@ int main(void) {
                 run_calc_command(&model, &state, &tok, &console, expr);
             }
         } else {
-            format_stem_prompt(active_lang, cmd, formatted_prompt, sizeof(formatted_prompt));
+            format_stem_prompt(active_lang, &tok, cmd, formatted_prompt, sizeof(formatted_prompt));
             run_generation(&model, &state, &tok, &console, formatted_prompt);
         }
     }

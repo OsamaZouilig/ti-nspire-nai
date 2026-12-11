@@ -10,78 +10,83 @@ Aucun module Wi-Fi, aucun pont série ESP32 et aucune connexion cloud ne sont ut
 
 Comment ça fonctionne
 
-Un petit modèle de langage d'environ 15M de paramètres tient dans la RAM d'une calculatrice et se débrouille très bien pour comprendre une question et choisir la bonne formule de physique ou d'électronique, mais les petits modèles sont mauvais en calcul numérique pur.
+Un modèle de langage de 18,42M de paramètres (`dim=384`, `10` couches, `6` têtes d'attention, tokenizer Byte-Level BPE `V=4096`, `seq=256`) tient directement dans la RAM de la calculatrice et comprend les questions de maths, physique, chimie et électronique — mais un petit modèle ne doit pas effectuer d'arithmétique flottante brute tout seul.
 
-Pour résoudre ce problème, nAI associe le réseau de neurones à un moteur de calcul natif en C :
+Dans la version `v1.2`, le modèle suit un **pré-entraînement WSD STEM sur 3,5 milliards de tokens** (manuels OpenStax, AutoMathText et notes universitaires STEM) suivi d'un **SFT STEM (Stage 2)** pour les conversions d'unités automatiques, le choix des formules et l'appel d'outil `<calc>...</calc>` couplé à un évaluateur natif en C :
 
-Choisir la formule : Tu poses une question de maths, physique ou électronique (en français ou en anglais). Le modèle écrit l'équation et place les nombres dans des balises <calc>...</calc> (par exemple : I = U / R = <calc>12 / 6).
+1. Choisir la formule et convertir les unités : Tu poses une question STEM (par exemple : `R = ? if V = 9 V, I = 30 mA`). Le modèle convertit vers les unités de base (`Convert 30 mA = 30 / 1000 A.`), pose l'équation et place l'expression dans les balises `<calc>...</calc>` (`By Ohm's law, R = V / I = <calc>9 / (30 / 1000)</calc> ohm.`).
+2. Calculer en natif : Dès que le moteur C détecte `<calc>`, il met en pause la génération de texte, évalue l'expression directement sur le processeur de la calculatrice et affiche `[calc: 9 / (30 / 1000) = 300]`.
+3. Continuer la phrase : Le résultat exact (`= 300</calc>`) est re-tokenisé et réinjecté dans le cache KV du modèle pour qu'il termine sa réponse proprement (`ohm.`).
 
-Calculer en natif : Dès que le programme C détecte <calc>, il met en pause la génération de texte, résout le calcul directement sur le processeur de la calculatrice et affiche [calc: 12 / 6 = 2].
+## Architecture `v1.2`, Quantification et Benchmarks Matériels
 
-Continuer la phrase : La réponse exacte est réinjectée dans la mémoire du modèle (cache KV) pour qu'il termine sa phrase proprement (A.).
+Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — la version `v1.2` cible la **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) tout en restant compatible à la compilation avec les **TI-Nspire CX / CX CAS** d'origine (`CX2=0`).
 
-## Benchmarks sur matériel réel (Base `v1.0`)
-
-Les binaires `.tns` de la version `v1.0` (`nspire-bench.tns` et `nai.tns` / `nspire-llm.tns`) fonctionnent **nativement tels quels sur les modèles TI-Nspire CX et CX II / CX II-T** sous Ndless, sans nécessiter de format binaire séparé.
-
-| Modèle de calculatrice | Fréquence CPU | Tas `malloc()` contigu max | MatMul `INT8` brut (`512x512`) | Vitesse LLM bout-en-bout (`v1.0`) |
+| Modèle de calculatrice | Fréquence CPU | Tas `malloc()` contigu max | MatMul `INT8` brut (`512x512`) | Vitesse de référence (`v1.0`, 8M) |
 | --- | --- | --- | --- | --- |
 | **TI-Nspire CX CAS** *(overclockée via Nover 3)* | ~220–240 MHz *(132 MHz d'origine)* | ~24 Mo | **20,59 MMAC/s** | **~0,93–1,66 tok/s** |
 | **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(fréquence d'origine)* | **22 Mo** (`23 068 672` o, 0 erreur RAM) | **35,54 MMAC/s** *(262,1M MAC en 7 375 ms)* | **1,10 tok/s** *(FR `/demo` : 47 tok en 42 353 ms)* |
 
-> **Précisions :**
-> - Les résultats précédents sur CX CAS (`20,59 MMAC/s`, `~0,93–1,66 tok/s`) ont été mesurés avec **l'overclocking Nover 3 actif (~220–240 MHz)** et non à 132 MHz d'origine.
-> - **Taille du modèle :** ~8,06 Mo par langue (quantifié `Q8_0` 8 bits, 6 couches, `dim=288`, `hidden_dim=768`, vocabulaire de 4 096 tokens).
-> - **Optimisations `v1.1` :** Préchargement complet de `model_q8.bin.tns` en un bloc RAM contigu au démarrage (avec repli par tenseur ou streaming flash), noyau produit scalaire `INT8` tuilé sur 2 lignes et déroulé 8× avec `SMLABB` ARMv5TE, sortie de `k_scale` hors de la boucle d'attention et compilation `-O3 -marm -mcpu=arm926ej-s -msoft-float -funroll-loops`.
+> **Précisions (`v1.2` Moteur & Modèle) :**
+> - **Architecture :** 18,42M de paramètres (`dim=384`, `hidden_dim=1120`, `10` couches, `6` têtes d'attention, `2` têtes KV en GQA 3:1, tokenizer Byte-Level BPE `V=4096`, `seq=256`, embeddings partagés).
+> - **Quantification et empreinte :** Quantifié `Q8_0` 8 bits (**`19,78 Mio`** / `20 740 652` o pour `model_q8.bin.tns` + `53 Ko` pour `tokenizer.bin.tns`). Précharge tout le modèle en un bloc RAM contigu (`[RAM preload]`) dans le tas de 22 Mio de la CX II-T CAS (avec repli automatique par tenseur ou streaming flash).
+> - **Moteur C `v1.2` (`nspire-llm/main.c`) :** Exécutable pur C doté de noyaux produit scalaire `INT8` ARMv5TE `SMLABB` tuilés sur 2 lignes sans débordement de pile (`dot32_2row_q8` / `dot32_1row_q8`, trame de pile de 68 octets), compilation `CX2=1` (`--uses-lcd-blit true`, aussi compilable avec `CX2=0`), et détection automatique du format chat `v1.2` `<|user|>`/`<|assistant|>` + Byte-Level BPE.
+> - Les mesures précédentes sur CX CAS (`20,59 MMAC/s`, `~0,93–1,66 tok/s`) ont été réalisées avec **l'overclocking Nover 3 actif (~220–240 MHz)** et non à 132 MHz d'origine.
 
-Exemple sur la calculatrice
+Exemples sur la calculatrice (`v1.2`)
 
-[FR]> salut
-Bonjour! Pose une question de maths, physique ou electronique.
-[9 tok in 6873 ms (1.30 tok/s)]
+[v1.2]> R = 100 ohms, I = 1 amp, V = ?
+By Ohm's law, V = I * R = <calc> [calc: 1 * 100 = 100]  V.
 
-[FR]> une resistance 6 ohm est sous 12 donne intensit
-Loi d'Ohm: I = U / R = <calc> [calc: 12 / 6 = 2] A.
-[17 tok in 17657 ms (0.96 tok/s)]
+[v1.2]> R = ? if V = 9 V, I = 30 mA
+Convert 30 mA = 30 / 1000 A. By Ohm's law, R = V / I = <calc> [calc: 9 / (30 / 1000) = 300]  ohm.
+
+[v1.2]> P = ? if V = 12 V, I=2A
+Power P = V * I = <calc> [calc: 12 * 2 = 24]  W.
+
+[v1.2]> Find the kinetic energy of a 500 g ball moving at 72 km/h.
+Convert m = 500 / 1000 kg and v = 72 / 3.6 m/s. KE = 0.5 * m * v^2 = <calc> [calc: 0.5 * (500 / 1000) * (72 / 3.6)^2 = 100]  J.
 
 
 Contenu du dépôt
 
-nspire-llm/ — Le programme C qui tourne sur la calculatrice (main.c et Makefile)
+nspire-llm/ — Le moteur d'inférence `Q8_0` pur C (`main.c` et `Makefile` supportant `CX2=1` et `CX2=0`)
 
-nspire-bench/ — Un petit benchmark en C utilisé pour mesurer la limite RAM et la vitesse brute de calcul de la calculatrice
+nspire-bench/ — Un petit benchmark en C utilisé pour mesurer la limite RAM et la vitesse brute `INT8` de la calculatrice
 
 nspire-libtest/ — Un test de base pour vérifier Ndless et l'affichage console
 
-trainer/ — Scripts Python (PyTorch) pour générer les problèmes STEM synthétiques, entraîner le tokenizer et le modèle, et exporter les fichiers 8 bits .bin.tns
+trainer/ — Scripts Python (`trainer/v12/` contient les scripts `v1.2` de pré-entraînement WSD sur 3,5B tokens, de SFT STEM Stage 2, d'évaluation sur 16 prompts et d'export `Q8_0`/Byte-Level BPE)
 
-Installation et utilisation (archive précompilée)
+Installation et utilisation (archive précompilée — `v1.2`)
 
-Assure-toi que Ndless est installé et actif sur ta TI-Nspire CX / CX CAS.
+**Disponibilité des versions :**
+- **Anglais `v1.2` (`nspire-llm-v1.2-en.zip`) — Disponible dès maintenant** sur la page Releases ! Contient `nspire_llm.tns`, `bench.tns`, `model_q8.bin.tns` et `tokenizer.bin.tns`.
+- **Français `v1.2` (`nspire-llm-v1.2-fr.zip`) — Arrive très bientôt.**
 
-Télécharge nAI-v1.0-nspire-cx.zip depuis la page Releases et décompresse-le sur ton ordinateur.
-
-Copie le dossier complet nspire-llm dans /documents/ sur ta calculatrice (via TI-Nspire Computer Link, nLink ou TILP) afin d'obtenir cette arborescence :
+1. Assure-toi que Ndless est installé et actif sur ta TI-Nspire CX / CX II CAS.
+2. Télécharge `nspire-llm-v1.2-en.zip` depuis la page Releases et décompresse-le sur ton ordinateur.
+3. Copie les 4 fichiers extraits directement dans `/documents/nspire-llm/` sur ta calculatrice (via TI-Nspire Computer Link, nLink ou TILP) :
 
 /documents/nspire-llm/
-├── nspire-llm.tns
-├── en/
-│   ├── model_q8.bin.tns
-│   └── tokenizer.bin.tns
-└── fr/
-    ├── model_q8.bin.tns
-    └── tokenizer.bin.tns
+├── nspire_llm.tns
+├── bench.tns
+├── model_q8.bin.tns
+└── tokenizer.bin.tns
 
+> **Mise à jour depuis `v1.0`/`v1.1` ?** Supprime ou vide les anciens sous-dossiers `en/` ou `fr/` dans `/documents/nspire-llm/` si tu places la `v1.2` à la racine, car `nspire_llm.tns` vérifie `en/` et `fr/` avant la racine. Dès que les deux packs de langue seront disponibles (à la sortie de `nspire-llm-v1.2-fr.zip`), tu pourras aussi les séparer dans `/documents/nspire-llm/en/` et `/documents/nspire-llm/fr/` pour choisir `[1] English` ou `[2] Francais` au démarrage et basculer avec `/lang`.
 
-Ouvre /documents/nspire-llm/nspire-llm.tns sur ta calculatrice et choisis [1] English ou [2] Francais.
+4. Ouvre `/documents/nspire-llm/nspire_llm.tns` sur ta calculatrice et pose tes questions de maths, physique, chimie ou électronique !
 
 Commandes dans l'application
 
-/lang en ou /lang fr — Basculer entre l'anglais et le français à la volée
+/lang en ou /lang fr — Basculer entre l'anglais et le français à la volée (lorsque les packs `en/` et `fr/` sont installés)
 
 /calc <expr> — Tester directement l'évaluateur mathématique C intégré
 
 /demo — Lancer une question d'exemple intégrée
+
+/quit — Quitter et revenir à l'OS TI-Nspire
 
 Maintenir ESC pendant qu'il écrit pour arrêter la génération
 
@@ -90,30 +95,35 @@ Compiler le projet soi-même
 1. Compiler l'application calculatrice (Linux / WSL2 avec le SDK Ndless)
 
 cd nspire-llm
-make clean && make CX2=0   # TI-Nspire CX / CX CAS originale
-make clean && make CX2=1   # TI-Nspire CX II / CX II CAS
+make clean && make CX2=1   # TI-Nspire CX II / CX II-T CAS (cible par défaut des releases)
+make clean && make CX2=0   # TI-Nspire CX / CX CAS d'origine
 
+2. Entraîner et exporter les poids `v1.2` (Python + CUDA)
 
-2. Entraîner et exporter ses propres poids (Python + CUDA)
+# Préparer le tokenizer Byte-Level BPE V=4096 et les jeux uint16 (OpenStax + AutoMathText + notes STEM)
+python trainer/v12/prepare_data.py
 
-cd trainer
-pip install -r requirements.txt
+# Stage 1 : Pré-entraînement WSD sur 3,5B tokens (53 400 pas, BF16, décroissance cosinus)
+python trainer/v12/train_wsd.py
 
-python generate_stem_data.py --lang fr --num_samples 250000
-python train_tokenizer.py --lang fr
-python train_stem.py --lang fr
-python export_q8.py --lang fr
+# Stage 2 : SFT STEM avec appels d'outils <calc> et conversions d'unités
+python trainer/v12/sft_en.py
 
+# Vérifier les 16 prompts de test STEM et exporter le modèle Q8_0 + tokenizer
+python trainer/v12/eval_sft_en.py
+python trainer/v12/export_v12.py
 
-(Remplace --lang fr par --lang en pour générer les fichiers du modèle anglais dans trainer/out/en/.)
+(Les anciens scripts synthétiques `v1.0`/`v1.1` restent disponibles dans `trainer/`.)
 
 Prochaines étapes
 
 [x] Tester et mesurer nativement sur une TI-Nspire CX II-T CAS (396 MHz, OS 5.3.0.564 + Ndless 5.3)
 
-[x] Optimiser la boucle interne `matmul()` (`SMLABB` tuilé 2 lignes, déroulage 8×) et précharger tout le modèle en RAM (`v1.1`)
+[x] Optimiser la boucle interne `matmul_q8()` avec des noyaux `SMLABB` ARMv5TE sans débordement de pile et préchargement complet en RAM
 
-[ ] Mesurer les gains de vitesse `v1.1` sur CX II-T CAS et CX CAS
+[x] Publier la version anglaise `v1.2` (`nspire-llm-v1.2-en.zip`) — 18,42M de paramètres entraînés sur 3,5B tokens STEM + SFT `<calc>`
+
+[ ] Publier le modèle français `v1.2` mis à jour (`nspire-llm-v1.2-fr.zip`) — arrive très bientôt !
 
 [ ] Ajouter la quantification 4 bits (Q4_0) pour faire tenir de plus gros modèles en RAM
 
