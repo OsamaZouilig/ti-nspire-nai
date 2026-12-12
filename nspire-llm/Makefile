@@ -1,7 +1,7 @@
 # Target selector:
-#   make CX2=0   -> TI-Nspire CX CAS (original CX / CM)
-#   make CX2=1   -> TI-Nspire CX II CAS (and post-2015 CX HW-W 240x320 models)
-CX2 ?= 0
+#   make CX2=1   -> TI-Nspire CX II / CX II-T CAS (default v1.3 native UI)
+#   make CX2=0   -> TI-Nspire CX / CX CAS (original CX / CM)
+CX2 ?= 1
 
 EXE       = nspire_llm
 GCC       = nspire-gcc
@@ -10,16 +10,10 @@ GENZEHN   = genzehn
 MAKEPRG   = make-prg
 
 GCCFLAGS  = -Wall -Wextra -O3 -marm -mcpu=arm926ej-s -msoft-float -DNSPIRE_CX2=$(CX2)
-LDFLAGS   = -lnspireio -lm -Wl,--no-warn-rwx-segments
-ZEHNFLAGS = --name "$(EXE)"
+LDFLAGS   = -lm -Wl,--no-warn-rwx-segments
+ZEHNFLAGS = --name "$(EXE)" --uses-lcd-blit true
 
-ifeq ($(CX2),1)
-	ZEHNFLAGS += --uses-lcd-blit true
-else
-	ZEHNFLAGS += --uses-lcd-blit false
-endif
-
-OBJS = main.o
+OBJS = main.o ui.o
 
 .PHONY: all clean
 

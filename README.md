@@ -91,17 +91,30 @@ Option B — Both English & French side-by-side (for `/lang` switching):
 
 4. Open `/documents/nspire-llm/nspire_llm.tns` on your calculator (`[1] English` or `[2] Francais` when both packs are present) and ask any math, physics, chemistry, electronics, or IPv4 question!
 
-Commands Inside the App
+Commands & `v1.3` Controls Inside the App
 
-/lang en or /lang fr — Switch between English and French on the fly (when both `en/` and `fr/` packs are installed)
+`= <expr>` or `/calc <expr>` — Instant `0 ms` direct C math evaluation (bypasses LLM inference and displays an inspectable result pill)
 
-/calc <expr> — Test the built-in C math evaluator directly
+`MENU` — Open the STEM quick-insert menu (`R = ? if V = , I = `, `f = ? if T =  ms`, `P = ? if V = , I = `, unit suffixes, `/demo`, language toggle) with automatic cursor placement
 
-/demo — Run a built-in example question
+`VAR` — Toggle the inset `<calc>` derivation drawer (`C: expr = result`) inside AI bubbles
 
-/quit — Exit back to the TI-Nspire OS
+`TAB` (or `/lang en`, `/lang fr`) — Switch between English and French on the fly (when both `en/` and `fr/` packs are installed)
 
-Hold ESC while it's typing to stop early
+`Up` / `Down` — Scroll the chat history; `Left` / `Right` — move the input cursor
+
+`/demo` — Run a built-in example question; `/clear` — clear chat history; `/quit` — exit back to the TI-Nspire OS
+
+Press `ESC` while generating to abort immediately (live `tok/s` telemetry is shown in the top-right status bar)
+
+Known Limitations & Best Practices
+
+Probed across a 42-question unseen/out-of-distribution test suite (23 English + 19 French):
+
+- **Single-step STEM scope:** The `18.42M` model excels on canonical single-step physics, electronics, chemistry, and algebra prompts (`Var = val unit` or templates from `MENU`). It is **not** a multi-step word-problem solver (chained formulas like *series resistance -> current -> power* or *F=ma -> distance* can drop or misbind variables) and is **not** a general symbolic CAS (avoid complex numbers, arbitrary trig, or nested calculus like chain-rule compositions).
+- **Prompt formatting sensitivity:** Write clean equations and explicit SI units (`V = 5 V, I = 500 mA` rather than `5v at 500ma`) or use `MENU` to insert pre-formatted templates with smart cursor placement at the first parameter.
+- **Over-refusal outside SFT coverage:** Stage 2 safety/scope conditioning intentionally declines off-topic prompts, and may also refuse general science/trivia questions or physics constants not covered in the SFT set (e.g., speed of light, biology definitions, trigonometric tables).
+- **Built-in safety controls:** Hold or press `ESC` at any time to stop generation immediately; a **nested-`<calc>` loop guard** automatically halts degenerate `<calc>` repetition loops (`[loop stopped]`); and `= <expr>` (or `/calc <expr>`) runs instant native C arithmetic without invoking the neural network.
 
 Building It Yourself
 
@@ -139,7 +152,7 @@ What's Next
 
 [x] Release updated French `v1.2` pack (`nspire-llm-v1.2-fr.zip`) — 18.42M parameters trained on 3.5B French STEM tokens (7.15B corpus) + rebalanced 50/50 `<calc>` / direct-formula SFT
 
-[ ] Build a native `lcd_blit` graphical chat UI (`v1.3`) to replace the basic text console
+[x] Build a native `lcd_blit` graphical chat UI (`v1.3` — 320x240 RGB565 bubbles, inline `<calc>` pills, `VAR` drawer, `MENU` smart-cursor templates, `= <expr>` instant C math, nested-`<calc>` loop guard, live `tok/s` telemetry)
 
 [ ] Add 4-bit quantization (`Q4_0`, `v2.0`) so bigger models can fit in RAM
 

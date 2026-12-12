@@ -18,14 +18,19 @@
  *   4. Zero-leak multi-turn loop: all buffers are allocated once at startup.
  */
 
+#if !defined(NSPIRE_HOST_TEST)
 #include <os.h>
+#else
+#include <libndls.h>
+#include <time.h>
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include <ctype.h>
-#include <nspireio/nspireio.h>
+#include "ui.h"
 
 #define EN_MODEL_PATH      "/documents/nspire-llm/en/model_q8.bin.tns"
 #define EN_TOKENIZER_PATH  "/documents/nspire-llm/en/tokenizer.bin.tns"
@@ -72,10 +77,74 @@
 #endif
 
 /* SP804 Dual-Timer 1 (32,768 Hz crystal clock on CX & CX II) */
+#define TIMER1_HZ       32768ULL
+#if !defined(NSPIRE_HOST_TEST)
 #define TIMER1_LOAD     (*(volatile uint32_t *)0x900D0000)
 #define TIMER1_VALUE    (*(volatile uint32_t *)0x900D0004)
 #define TIMER1_CTRL     (*(volatile uint32_t *)0x900D0008)
-#define TIMER1_HZ       32768ULL
+#endif
+
+typedef struct {
+#if !defined(NSPIRE_HOST_TEST)
+    uint32_t saved_load;
+    uint32_t saved_ctrl;
+    uint32_t t_start;
+#else
+    clock_t t_start;
+#endif
+} NspireTimer;
+
+static void nspire_timer_start(NspireTimer *t) {
+#if !defined(NSPIRE_HOST_TEST)
+    t->saved_load = TIMER1_LOAD;
+    t->saved_ctrl = TIMER1_CTRL;
+    TIMER1_CTRL = 0;
+    TIMER1_LOAD = 0xFFFFFFFFu;
+    TIMER1_CTRL = 0x82u;
+    t->t_start = TIMER1_VALUE;
+#else
+    t->t_start = clock();
+#endif
+}
+
+static uint32_t nspire_timer_elapsed_ms(const NspireTimer *t) {
+#if !defined(NSPIRE_HOST_TEST)
+    uint32_t elapsed_ticks = t->t_start - TIMER1_VALUE;
+    return (uint32_t)(((uint64_t)elapsed_ticks * 1000ULL) / TIMER1_HZ);
+#else
+    clock_t dt = clock() - t->t_start;
+    return (uint32_t)(((uint64_t)dt * 1000ULL) / (uint64_t)CLOCKS_PER_SEC);
+#endif
+}
+
+static uint64_t nspire_timer_tok_s_x100(const NspireTimer *t, int gen_count) {
+    if (gen_count <= 0) {
+        return 0ULL;
+    }
+#if !defined(NSPIRE_HOST_TEST)
+    uint32_t elapsed_ticks = t->t_start - TIMER1_VALUE;
+    if (elapsed_ticks == 0) {
+        elapsed_ticks = 1;
+    }
+    return ((uint64_t)gen_count * TIMER1_HZ * 100ULL) / (uint64_t)elapsed_ticks;
+#else
+    uint32_t ms = nspire_timer_elapsed_ms(t);
+    if (ms == 0) {
+        ms = 1;
+    }
+    return ((uint64_t)gen_count * 100000ULL) / (uint64_t)ms;
+#endif
+}
+
+static void nspire_timer_stop(NspireTimer *t) {
+#if !defined(NSPIRE_HOST_TEST)
+    TIMER1_CTRL = 0;
+    TIMER1_LOAD = t->saved_load;
+    TIMER1_CTRL = t->saved_ctrl;
+#else
+    (void)t;
+#endif
+}
 
 /* =========================================================================
  * Model & Quantized Tensor Structures
@@ -1186,11 +1255,9 @@ static const char *decode_token(const Tokenizer *t, int prev_token, int token) {
 }
 
 /*
- * Print decoded token text safely to the LCD, translating any inline
- * <0x0A>, <0x09>, or <0xHH> byte tokens into clean characters.
+ * Convert decoded token text into strict printable ASCII (expanding <0xHH> byte tokens).
  */
-static void print_decoded_token(nio_console *csl, const char *piece) {
-    char out[128];
+static void sanitize_piece_ascii(const char *piece, char *out, size_t cap) {
     size_t out_len = 0;
 
     for (size_t i = 0; piece[i] != '\0'; ) {
@@ -1203,22 +1270,17 @@ static void print_decoded_token(nio_console *csl, const char *piece) {
         }
 
         if (byte_val == '\t') {
-            if (out_len + 2 < sizeof(out)) {
+            if (out_len + 2 < cap) {
                 out[out_len++] = ' ';
                 out[out_len++] = ' ';
             }
         } else if (byte_val == '\n' || (byte_val >= 0x20 && byte_val <= 0x7E)) {
-            if (out_len + 1 < sizeof(out)) {
+            if (out_len + 1 < cap) {
                 out[out_len++] = (char)byte_val;
             }
         }
     }
-
-    if (out_len > 0) {
-        out[out_len] = '\0';
-        nio_printf("%s", out);
-        nio_fflush(csl);
-    }
+    out[out_len] = '\0';
 }
 
 /*
@@ -1558,56 +1620,123 @@ static int has_stop_sequence(const char *tail) {
            strstr(tail, "\nQ:") != NULL;
 }
 
+static int suffix_calc_prefix_len(const char *s, size_t slen) {
+    const char *tag = CALC_OPEN_TAG; /* "<calc>", len 6 */
+    for (int k = 5; k >= 1; k--) {
+        if (slen >= (size_t)k && memcmp(s + slen - k, tag, (size_t)k) == 0) {
+            return k;
+        }
+    }
+    return 0;
+}
+
 /*
  * Handle a newly sampled piece while in CALC_STATE_NORMAL.
+ * Buffers partial "<calc" prefixes so raw "<calc>" never flashes inside UI bubbles.
  * Returns 1 to continue generation, 0 if a stop sequence was encountered.
  */
-static int handle_normal_piece(nio_console *csl, const char *piece,
+static int handle_normal_piece(UIState *ui, int ai_idx, const char *piece,
                                CalcState *calc_state, char *tail_buf,
-                               size_t tail_cap, char *calc_expr_buf,
+                               size_t tail_cap, char *pending_tag,
+                               size_t pending_cap, char *calc_expr_buf,
                                size_t calc_buf_cap, size_t *calc_len) {
-    append_tail(tail_buf, tail_cap, piece);
+    char clean[128];
+    sanitize_piece_ascii(piece, clean, sizeof(clean));
+    if (clean[0] == '\0') {
+        ui_render(ui);
+        return 1;
+    }
+
+    append_tail(tail_buf, tail_cap, clean);
     if (has_stop_sequence(tail_buf)) {
         return 0;
     }
-    if (strcmp(piece, CALC_CLOSE_TAG) != 0) {
-        print_decoded_token(csl, piece);
+    if (strcmp(clean, CALC_CLOSE_TAG) == 0) {
+        ui_render(ui);
+        return 1;
     }
 
-    char *tag = strstr(tail_buf, CALC_OPEN_TAG);
-    if (tag != NULL) {
-        /* Transition to IN_CALC and preserve any chars after "<calc>". */
+    char work[160];
+    snprintf(work, sizeof(work), "%s%s", pending_tag, clean);
+    pending_tag[0] = '\0';
+
+    char *open = strstr(work, CALC_OPEN_TAG);
+    if (open != NULL) {
+        *open = '\0';
+        if (work[0] != '\0') {
+            ui_msg_append_text(ui, ai_idx, work);
+        }
+        const char *after = open + strlen(CALC_OPEN_TAG);
+        /* Nested <calc> emitted inside the same chunk: abort degenerate loop cleanly. */
+        if (strstr(after, CALC_OPEN_TAG) != NULL) {
+            ui_msg_set_calc_pending(ui, ai_idx, 0);
+            ui_msg_append_text(ui, ai_idx, " [loop stopped]");
+            *calc_state = CALC_STATE_NORMAL;
+            *calc_len = 0;
+            calc_expr_buf[0] = '\0';
+            tail_buf[0] = '\0';
+            ui_render(ui);
+            return 0;
+        }
+
         *calc_state = CALC_STATE_IN_CALC;
         *calc_len = 0;
         calc_expr_buf[0] = '\0';
-        const char *after = tag + strlen(CALC_OPEN_TAG);
+        ui_msg_set_calc_pending(ui, ai_idx, 1);
+
         if (*after != '\0') {
             size_t alen = strlen(after);
             size_t max_keep = (calc_buf_cap > 1) ? (calc_buf_cap - 1) : 0;
-            if (alen > CALC_MAX_EXPR + 8) {
-                alen = CALC_MAX_EXPR + 8;
-            }
-            if (alen > max_keep) {
-                alen = max_keep;
-            }
+            if (alen > CALC_MAX_EXPR + 8) alen = CALC_MAX_EXPR + 8;
+            if (alen > max_keep) alen = max_keep;
             memcpy(calc_expr_buf, after, alen);
             calc_expr_buf[alen] = '\0';
             *calc_len = alen;
         }
         tail_buf[0] = '\0';
+        ui_render(ui);
+        return 1;
     }
+
+    size_t wlen = strlen(work);
+    int hold = suffix_calc_prefix_len(work, wlen);
+    if (hold > 0 && (size_t)hold < pending_cap) {
+        memcpy(pending_tag, work + wlen - hold, (size_t)hold);
+        pending_tag[hold] = '\0';
+        work[wlen - hold] = '\0';
+    }
+    if (work[0] != '\0') {
+        ui_msg_append_text(ui, ai_idx, work);
+    }
+    ui_render(ui);
     return 1;
+}
+
+static void update_live_tok_status(UIState *ui, const NspireTimer *timer,
+                                   int gen_count, int aborted) {
+    char st_buf[32];
+    if (gen_count <= 0) {
+        snprintf(st_buf, sizeof(st_buf), "%s", aborted ? "STOP 0.00 tok/s" : "GEN.. [ESC]");
+    } else {
+        uint64_t tok_s_x100 = nspire_timer_tok_s_x100(timer, gen_count);
+        snprintf(st_buf, sizeof(st_buf), "%s%lu.%02lu tok/s",
+                 aborted ? "STOP " : "",
+                 (unsigned long)(tok_s_x100 / 100ULL),
+                 (unsigned long)(tok_s_x100 % 100ULL));
+    }
+    ui_set_status(ui, st_buf);
 }
 
 /*
  * Resolve a closed <calc>expr</calc> block:
  *   1. Evaluate `expr` in C via eval_math_expr().
- *   2. Print the resolved expression & result visibly to the LCD.
+ *   2. Replace the pending pill in the AI bubble with `[ val_str > ]` and store
+ *      `"expr"` + `"val_str"` for the KEY_NSPIRE_VAR inset drawer.
  *   3. Tokenize `" = <res></calc>"` and feed through forward() to update the
  *      KV cache before resuming autoregressive generation.
  */
 static float *resolve_and_inject_calc(Model *m, RunState *s, const Tokenizer *tok,
-                                      nio_console *csl, const char *expr,
+                                      UIState *ui, int ai_idx, const char *expr,
                                       int *pos, int steps, int *last_token,
                                       int *aborted) {
     int err = 0;
@@ -1620,19 +1749,18 @@ static float *resolve_and_inject_calc(Model *m, RunState *s, const Tokenizer *to
         snprintf(val_str, sizeof(val_str), "ERR");
     }
 
+    ui_msg_add_calc(ui, ai_idx, expr, val_str);
+    ui_render(ui);
+
     char inject_str[64];
     snprintf(inject_str, sizeof(inject_str), " = %s%s", val_str, CALC_CLOSE_TAG);
-
-    /* Display resolved tool call clearly on the LCD. */
-    nio_printf(" [calc: %s = %s] ", expr, val_str);
-    nio_fflush(csl);
 
     int inject_tokens[64];
     int n_inj = encode_text(tok, inject_str, 0, 0, inject_tokens, 64);
     float *logits = NULL;
 
     for (int i = 0; i < n_inj && *pos < steps; i++) {
-        if (isKeyPressed(KEY_NSPIRE_ESC)) {
+        if (ui_check_gen_keys(ui)) {
             *aborted = 1;
             break;
         }
@@ -1643,8 +1771,87 @@ static float *resolve_and_inject_calc(Model *m, RunState *s, const Tokenizer *to
     return logits;
 }
 
+/*
+ * Handle a newly sampled piece while in CALC_STATE_IN_CALC.
+ * Guards against nested <calc> repetition loops before closing </calc>.
+ * Returns 1 to continue generation, 0 if loop guard / stop sequence / abort fired.
+ */
+static int handle_in_calc_piece(Model *m, RunState *s, const Tokenizer *tok,
+                                UIState *ui, int ai_idx, const char *piece,
+                                CalcState *calc_state, char *tail_buf,
+                                size_t tail_cap, char *pending_tag,
+                                size_t pending_cap, char *calc_expr_buf,
+                                size_t calc_buf_cap, size_t *calc_len,
+                                int *pos, int steps, int *token,
+                                int *gen_count, const NspireTimer *timer,
+                                int *aborted) {
+    char clean_c[128];
+    sanitize_piece_ascii(piece, clean_c, sizeof(clean_c));
+    size_t plen = strlen(clean_c);
+    size_t room = (calc_buf_cap - 1) - *calc_len;
+    size_t copy_n = (plen < room) ? plen : room;
+    memcpy(calc_expr_buf + *calc_len, clean_c, copy_n);
+    *calc_len += copy_n;
+    calc_expr_buf[*calc_len] = '\0';
+
+    char *close_tag = strstr(calc_expr_buf, CALC_CLOSE_TAG);
+    char *nested_open = strstr(calc_expr_buf, CALC_OPEN_TAG);
+    if (nested_open != NULL && (close_tag == NULL || nested_open < close_tag)) {
+        ui_msg_set_calc_pending(ui, ai_idx, 0);
+        ui_msg_append_text(ui, ai_idx, " [loop stopped]");
+        *calc_state = CALC_STATE_NORMAL;
+        *calc_len = 0;
+        calc_expr_buf[0] = '\0';
+        tail_buf[0] = '\0';
+        pending_tag[0] = '\0';
+        ui_render(ui);
+        return 0;
+    }
+
+    if (close_tag != NULL) {
+        *close_tag = '\0';
+        float *inj_logits = resolve_and_inject_calc(
+            m, s, tok, ui, ai_idx, calc_expr_buf, pos, steps, token, aborted);
+        *calc_state = CALC_STATE_NORMAL;
+        *calc_len = 0;
+        calc_expr_buf[0] = '\0';
+        tail_buf[0] = '\0';
+        pending_tag[0] = '\0';
+
+        if (*aborted || *pos >= steps || !inj_logits) {
+            return 0;
+        }
+        int after_calc = argmax(inj_logits, m->cfg.vocab_size);
+        if (is_stop_token(tok, after_calc)) {
+            return 0;
+        }
+        const char *after_piece = decode_token(tok, *token, after_calc);
+        if (is_stop_piece(after_piece)) {
+            return 0;
+        }
+        (*gen_count)++;
+        *token = after_calc;
+        update_live_tok_status(ui, timer, *gen_count, 0);
+        return handle_normal_piece(ui, ai_idx, after_piece, calc_state, tail_buf,
+                                   tail_cap, pending_tag, pending_cap,
+                                   calc_expr_buf, calc_buf_cap, calc_len);
+    }
+
+    if (*calc_len >= CALC_MAX_EXPR) {
+        ui_msg_set_calc_pending(ui, ai_idx, 0);
+        ui_msg_append_text(ui, ai_idx, " [calc limit] ");
+        *calc_state = CALC_STATE_NORMAL;
+        *calc_len = 0;
+        calc_expr_buf[0] = '\0';
+        tail_buf[0] = '\0';
+        pending_tag[0] = '\0';
+    }
+    ui_render(ui);
+    return 1;
+}
+
 static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
-                           nio_console *csl, const char *prompt) {
+                           UIState *ui, const char *display_user, const char *prompt) {
     int prompt_tokens[MAX_SEQ_LEN];
     int num_prompt = encode_text(tok, prompt, 1, tok->is_chat_v12 ? 0 : 1,
                                  prompt_tokens, MAX_SEQ_LEN - 1);
@@ -1652,18 +1859,21 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
         return;
     }
 
+    if (display_user && display_user[0] != '\0') {
+        ui_add_msg(ui, 0, display_user);
+    }
+    int ai_idx = ui_add_msg(ui, 1, "");
+    ui->generating = 1;
+    ui_set_status(ui, "GEN.. [ESC]");
+    ui_render(ui);
+
     int steps = m->cfg.seq_len;
     if (steps > num_prompt + MAX_GEN_TOKENS) {
         steps = num_prompt + MAX_GEN_TOKENS;
     }
 
-    /* Start SP804 Timer 1 (32,768 Hz free-running 32-bit down-counter). */
-    uint32_t saved_load = TIMER1_LOAD;
-    uint32_t saved_ctrl = TIMER1_CTRL;
-    TIMER1_CTRL = 0;
-    TIMER1_LOAD = 0xFFFFFFFFu;
-    TIMER1_CTRL = 0x82u;
-    uint32_t t_start = TIMER1_VALUE;
+    NspireTimer timer;
+    nspire_timer_start(&timer);
 
     int token = prompt_tokens[0];
     int pos = 0;
@@ -1672,11 +1882,12 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
 
     CalcState calc_state = CALC_STATE_NORMAL;
     char tail_buf[32] = {0};
+    char pending_tag[16] = {0};
     char calc_expr_buf[CALC_MAX_EXPR + 16] = {0};
     size_t calc_len = 0;
 
     while (pos < steps) {
-        if (isKeyPressed(KEY_NSPIRE_ESC)) {
+        if (ui_check_gen_keys(ui)) {
             aborted = 1;
             break;
         }
@@ -1702,125 +1913,83 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
         }
         gen_count++;
         token = next;
+        update_live_tok_status(ui, &timer, gen_count, 0);
 
         if (calc_state == CALC_STATE_NORMAL) {
-            if (!handle_normal_piece(csl, piece, &calc_state, tail_buf,
-                                     sizeof(tail_buf), calc_expr_buf,
+            if (!handle_normal_piece(ui, ai_idx, piece, &calc_state, tail_buf,
+                                     sizeof(tail_buf), pending_tag,
+                                     sizeof(pending_tag), calc_expr_buf,
                                      sizeof(calc_expr_buf), &calc_len)) {
                 break;
             }
         } else {
-            /* CALC_STATE_IN_CALC: buffer characters until "</calc>" or safety cap. */
-            size_t plen = strlen(piece);
-            size_t room = (sizeof(calc_expr_buf) - 1) - calc_len;
-            size_t copy_n = (plen < room) ? plen : room;
-            memcpy(calc_expr_buf + calc_len, piece, copy_n);
-            calc_len += copy_n;
-            calc_expr_buf[calc_len] = '\0';
-
-            char *close_tag = strstr(calc_expr_buf, CALC_CLOSE_TAG);
-            if (close_tag != NULL) {
-                *close_tag = '\0';
-                float *inj_logits = resolve_and_inject_calc(
-                    m, s, tok, csl, calc_expr_buf, &pos, steps, &token, &aborted);
-                calc_state = CALC_STATE_NORMAL;
-                calc_len = 0;
-                calc_expr_buf[0] = '\0';
-                tail_buf[0] = '\0';
-
-                if (aborted || pos >= steps || !inj_logits) {
-                    break;
-                }
-                /* Sample the next token from the injected tool-result logits. */
-                int after_calc = argmax(inj_logits, m->cfg.vocab_size);
-                if (is_stop_token(tok, after_calc)) {
-                    break;
-                }
-                const char *after_piece = decode_token(tok, token, after_calc);
-                if (is_stop_piece(after_piece)) {
-                    break;
-                }
-                gen_count++;
-                token = after_calc;
-                if (!handle_normal_piece(csl, after_piece, &calc_state, tail_buf,
-                                         sizeof(tail_buf), calc_expr_buf,
-                                         sizeof(calc_expr_buf), &calc_len)) {
-                    break;
-                }
-            } else if (calc_len >= CALC_MAX_EXPR) {
-                nio_printf(" [calc limit] ");
-                nio_fflush(csl);
-                calc_state = CALC_STATE_NORMAL;
-                calc_len = 0;
-                calc_expr_buf[0] = '\0';
-                tail_buf[0] = '\0';
+            if (!handle_in_calc_piece(m, s, tok, ui, ai_idx, piece, &calc_state,
+                                      tail_buf, sizeof(tail_buf), pending_tag,
+                                      sizeof(pending_tag), calc_expr_buf,
+                                      sizeof(calc_expr_buf), &calc_len,
+                                      &pos, steps, &token, &gen_count,
+                                      &timer, &aborted)) {
+                break;
             }
         }
     }
 
-    uint32_t t_end = TIMER1_VALUE;
-    TIMER1_CTRL = 0;
-    TIMER1_LOAD = saved_load;
-    TIMER1_CTRL = saved_ctrl;
-
-    uint32_t elapsed_ticks = t_start - t_end;
-    if (elapsed_ticks == 0) {
-        elapsed_ticks = 1;
+    if (pending_tag[0] != '\0') {
+        ui_msg_append_text(ui, ai_idx, pending_tag);
     }
-    uint64_t elapsed_ms = ((uint64_t)elapsed_ticks * 1000ULL) / TIMER1_HZ;
-    uint64_t tok_s_x100 = ((uint64_t)gen_count * TIMER1_HZ * 100ULL) / (uint64_t)elapsed_ticks;
-    uint64_t tot_tok = (uint64_t)(num_prompt + gen_count);
-    uint64_t tot_s_x100 = (tot_tok * TIMER1_HZ * 100ULL) / (uint64_t)elapsed_ticks;
+    ui_msg_set_calc_pending(ui, ai_idx, 0);
 
-    nio_printf("\n[%s%d gen (+%d in) in %lu ms | %lu.%02lu gen, %lu.%02lu tot tok/s]\n",
-               aborted ? "aborted, " : "",
-               gen_count, num_prompt, (unsigned long)elapsed_ms,
-               (unsigned long)(tok_s_x100 / 100ULL),
-               (unsigned long)(tok_s_x100 % 100ULL),
-               (unsigned long)(tot_s_x100 / 100ULL),
-               (unsigned long)(tot_s_x100 % 100ULL));
-    nio_fflush(csl);
+    ui->last_gen_tokens = gen_count;
+    ui->last_gen_ms = nspire_timer_elapsed_ms(&timer);
+    update_live_tok_status(ui, &timer, gen_count, aborted);
+    nspire_timer_stop(&timer);
+
+    ui->generating = 0;
+    ui_render(ui);
 }
 
-/* Direct /calc <expr> test command: evaluates expression and verifies KV injection. */
-static void run_calc_command(Model *m, RunState *s, const Tokenizer *tok,
-                             nio_console *csl, const char *expr) {
+/* Instant Direct C Calculator Mode (`= <expr>` or `/calc <expr>`): 0 ms, bypasses LLM. */
+static void run_direct_calc(UIState *ui, const char *display_user, const char *expr) {
+    ui_add_msg(ui, 0, display_user);
+
     int err = 0;
     double res = eval_math_expr(expr, &err);
     char val_str[32];
 
     if (err == 2) {
-        nio_printf("calc error: division by zero\n");
-        nio_fflush(csl);
+        ui_add_msg(ui, 1, "calc error: division by zero");
+        ui_set_status(ui, "CALC ERR");
+        ui_render(ui);
         return;
     } else if (err != 0) {
-        nio_printf("calc error: invalid expression\n");
-        nio_fflush(csl);
+        ui_add_msg(ui, 1, "calc error: invalid expression");
+        ui_set_status(ui, "CALC ERR");
+        ui_render(ui);
         return;
     }
 
     format_calc_result(res, val_str, sizeof(val_str));
-    nio_printf("= %s\n", val_str);
 
-    /* Feed "<calc>expr = val</calc>" through forward() from pos=0 to verify KV injection. */
-    char seq_buf[160];
-    snprintf(seq_buf, sizeof(seq_buf), "%s%s = %s%s",
-             CALC_OPEN_TAG, expr, val_str, CALC_CLOSE_TAG);
+    int ai_idx = ui_add_msg(ui, 1, "= ");
+    ui_msg_add_calc(ui, ai_idx, expr, val_str);
+    ui_set_status(ui, "CALC 0ms");
+    ui_render(ui);
+}
 
-    int tokens[MAX_SEQ_LEN];
-    int n_tok = encode_text(tok, seq_buf, 1, 0, tokens, MAX_SEQ_LEN);
-    int pos = 0;
-    for (int i = 0; i < n_tok && pos < m->cfg.seq_len; i++) {
-        forward(m, s, tokens[i], pos);
-        pos++;
-    }
-    nio_printf("[KV inject OK: %d tokens fed, pos=%d]\n", n_tok, pos);
-    nio_fflush(csl);
+static void format_idle_status(const Model *m, char *buf, size_t cap) {
+    uint64_t bytes = (uint64_t)expected_model_bytes(&m->cfg);
+    uint64_t mib_x10 = (bytes * 10ULL + 524288ULL) / 1048576ULL;
+    const char *mode_tag = (m->load_mode == LOAD_MODE_STREAMING) ? "STR" : "RAM";
+    snprintf(buf, cap, "%s %lu.%luM", mode_tag,
+             (unsigned long)(mib_x10 / 10ULL),
+             (unsigned long)(mib_x10 % 10ULL));
 }
 
 /* =========================================================================
  * Interactive Entry Point
  * ========================================================================= */
+
+static UIState g_ui;
 
 static char *trim_whitespace(char *s) {
     while (*s != '\0' && isspace((unsigned char)*s)) {
@@ -1831,15 +2000,6 @@ static char *trim_whitespace(char *s) {
         s[--len] = '\0';
     }
     return s;
-}
-
-static void exit_pause(nio_console *console) {
-    nio_printf("\nPress any key to exit...\n");
-    nio_fflush(console);
-    wait_no_key_pressed();
-    wait_key_pressed();
-    wait_no_key_pressed();
-    nio_free(console);
 }
 
 typedef enum {
@@ -1890,90 +2050,59 @@ static int lang_pack_available(LangPack lang) {
 }
 
 static int load_language_pack(LangPack lang, Model *m, RunState *s,
-                              Tokenizer *tok, nio_console *csl) {
+                              Tokenizer *tok, UIState *ui) {
     const char *mpath = NULL;
     const char *tpath = NULL;
     get_lang_paths(lang, &mpath, &tpath);
 
-    nio_printf("Loading [%s] %s...\n", lang_code(lang), mpath);
-    nio_fflush(csl);
+    char l1[64], l2[64];
+    snprintf(l1, sizeof(l1), "Loading [%s] model...", lang_code(lang));
+    snprintf(l2, sizeof(l2), "Arch: %s %s", BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
+    ui_draw_splash(ui, "v1.3 RGB565", l1, l2, "Reading Q8_0 weights...");
+
     if (!load_model(mpath, m)) {
-        nio_printf("ERROR: Failed to load %s!\n", mpath);
-        nio_fflush(csl);
+        ui_draw_splash(ui, "ERROR", "Failed to load model_q8.bin.tns", mpath, "Press any key to exit");
         return 0;
     }
-    nio_printf("Model: dim=%ld L=%ld H=%ld V=%ld seq=%ld [%s]\n",
-               (long)m->cfg.dim, (long)m->cfg.n_layers,
-               (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
-               (long)m->cfg.seq_len, load_mode_name(m->load_mode));
 
-    nio_printf("Loading [%s] %s...\n", lang_code(lang), tpath);
-    nio_fflush(csl);
+    snprintf(l1, sizeof(l1), "dim=%ld L=%ld H=%ld V=%ld",
+             (long)m->cfg.dim, (long)m->cfg.n_layers,
+             (long)m->cfg.n_heads, (long)m->cfg.vocab_size);
+    snprintf(l2, sizeof(l2), "Mode: %s", load_mode_name(m->load_mode));
+    ui_draw_splash(ui, "v1.3 RGB565", l1, l2, "Loading BPE tokenizer...");
+
     if (!load_tokenizer(tpath, tok, m->cfg.vocab_size)) {
-        nio_printf("ERROR: Failed to load %s!\n", tpath);
-        nio_fflush(csl);
+        ui_draw_splash(ui, "ERROR", "Failed to load tokenizer.bin.tns", tpath, "Press any key to exit");
         free_model(m);
         return 0;
     }
-    nio_printf("Tokenizer: V=%ld [%s]\n",
-               (long)tok->vocab_size, tok->is_chat_v12 ? "v1.2 chat" : "legacy");
 
     if (!alloc_run_state(s, &m->cfg)) {
-        nio_printf("ERROR: Out of memory allocating RunState!\n");
-        nio_fflush(csl);
+        ui_draw_splash(ui, "ERROR", "Out of memory for RunState!", "", "Press any key to exit");
         free_tokenizer(tok);
         free_model(m);
         return 0;
     }
+
+    ui_set_lang(ui, tok->is_chat_v12 ? (lang == LANG_FR ? "FR" : (lang == LANG_EN ? "EN" : "v1.2"))
+                                     : lang_code(lang),
+                lang == LANG_FR);
     return 1;
 }
 
-static int select_startup_language(nio_console *csl, LangPack *out_lang) {
-    int has_en = lang_pack_available(LANG_EN);
-    int has_fr = lang_pack_available(LANG_FR);
-    int has_legacy = lang_pack_available(LANG_LEGACY);
-
-    if (has_en && has_fr) {
-        char choice_buf[32];
-        for (;;) {
-            wait_no_key_pressed();
-            nio_printf("Select language: [1] English  [2] Francais: ");
-            nio_fflush(csl);
-            if (!nio_fgets(choice_buf, (int)sizeof(choice_buf), csl)) {
-                nio_printf("\n");
-                continue;
-            }
-            char *c = trim_whitespace(choice_buf);
-            if (c[0] == '\0' || strcmp(c, "1") == 0 ||
-                strcmp(c, "en") == 0 || strcmp(c, "EN") == 0) {
-                *out_lang = LANG_EN;
-                return 1;
-            }
-            if (strcmp(c, "2") == 0 ||
-                strcmp(c, "fr") == 0 || strcmp(c, "FR") == 0) {
-                *out_lang = LANG_FR;
-                return 1;
-            }
-            if (strcmp(c, "/quit") == 0 || strcmp(c, "/exit") == 0) {
-                return 0;
-            }
-            nio_printf("Invalid choice. Enter 1 (en) or 2 (fr).\n");
-        }
-    } else if (has_en) {
+static int detect_startup_language(LangPack *out_lang) {
+    if (lang_pack_available(LANG_EN)) {
         *out_lang = LANG_EN;
         return 1;
-    } else if (has_fr) {
+    }
+    if (lang_pack_available(LANG_FR)) {
         *out_lang = LANG_FR;
         return 1;
-    } else if (has_legacy) {
+    }
+    if (lang_pack_available(LANG_LEGACY)) {
         *out_lang = LANG_LEGACY;
         return 1;
     }
-
-    nio_printf("ERROR: No model pack found!\n");
-    nio_printf("Expected /documents/nspire-llm/en/ and/or fr/\n");
-    nio_printf("(with model_q8.bin.tns and tokenizer.bin.tns)\n");
-    nio_fflush(csl);
     return 0;
 }
 
@@ -1994,8 +2123,45 @@ static void format_stem_prompt(LangPack lang, const Tokenizer *tok,
     }
 }
 
+static void add_welcome_msg(UIState *ui, const Model *m, const Tokenizer *tok, LangPack lang) {
+    char msg[240];
+    snprintf(msg, sizeof(msg),
+             "Loaded %s (dim=%ld L=%ld %s, %s). Keys: MENU=STEM, VAR=calc, TAB=EN/FR, Up/Dn=scroll.",
+             lang_code(lang), (long)m->cfg.dim, (long)m->cfg.n_layers,
+             load_mode_name(m->load_mode), tok->is_chat_v12 ? "v1.2" : "legacy");
+    ui_add_msg(ui, 1, msg);
+}
+
+static void handle_switch_lang(LangPack *active_lang, LangPack target,
+                               Model *model, RunState *state, Tokenizer *tok, UIState *ui) {
+    if (target == *active_lang) {
+        return;
+    }
+    if (!lang_pack_available(target)) {
+        ui_set_status(ui, (target == LANG_EN) ? "NO en/ PACK" : "NO fr/ PACK");
+        ui_render(ui);
+        return;
+    }
+    free_run_state(state);
+    free_tokenizer(tok);
+    free_model(model);
+
+    if (load_language_pack(target, model, state, tok, ui)) {
+        *active_lang = target;
+        ui_add_msg(ui, 1, (target == LANG_FR) ? "Mode Francais actif." : "English mode active.");
+        char idle_st[32];
+        format_idle_status(model, idle_st, sizeof(idle_st));
+        ui_set_status(ui, idle_st);
+        ui_render(ui);
+    } else if (!load_language_pack(*active_lang, model, state, tok, ui)) {
+        ui_draw_splash(ui, "FATAL", "Could not restore model pack", "", "Press any key to exit");
+        ui_wait_any_key();
+        exit(1);
+    }
+}
+
+#ifndef NSPIRE_HOST_TEST
 int main(void) {
-    nio_console console;
     Model model;
     RunState state;
     Tokenizer tok;
@@ -2005,43 +2171,66 @@ int main(void) {
     memset(&state, 0, sizeof(state));
     memset(&tok, 0, sizeof(tok));
 
-    if (!nio_init(&console, NIO_MAX_COLS, NIO_MAX_ROWS, 0, 0,
-                  NIO_COLOR_BLACK, NIO_COLOR_WHITE, true)) {
-        return 1;
-    }
-    nio_set_default(&console);
-
-    nio_printf("nAI v1.2: Offline STEM LLM + <calc> [%s %s]\n",
-               BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
-    nio_printf("===========================================\n");
-
-    if (!select_startup_language(&console, &active_lang)) {
-        exit_pause(&console);
+    if (!ui_init(&g_ui)) {
         return 1;
     }
 
-    if (!load_language_pack(active_lang, &model, &state, &tok, &console)) {
-        exit_pause(&console);
+    if (!detect_startup_language(&active_lang)) {
+        ui_draw_splash(&g_ui, "v1.3 ERROR",
+                       "No model pack found under",
+                       "/documents/nspire-llm/ (or en/, fr/)",
+                       "Press any key to exit");
+        ui_wait_any_key();
+        ui_shutdown(&g_ui);
         return 1;
     }
 
-    nio_printf("Ready! Commands: /lang <en|fr>, /demo, /calc <expr>, /quit\n");
-    nio_printf("(Hold ESC during generation to stop early)\n");
-    nio_fflush(&console);
+    if (!load_language_pack(active_lang, &model, &state, &tok, &g_ui)) {
+        ui_wait_any_key();
+        ui_shutdown(&g_ui);
+        return 1;
+    }
 
-    char prompt_buf[192];
+    add_welcome_msg(&g_ui, &model, &tok, active_lang);
+    char idle_st[32];
+    format_idle_status(&model, idle_st, sizeof(idle_st));
+    ui_set_status(&g_ui, idle_st);
+    ui_render(&g_ui);
+
+    char prompt_buf[UI_INPUT_CAP];
     char formatted_prompt[224];
     for (;;) {
-        wait_no_key_pressed();
-        if (active_lang == LANG_LEGACY) {
-            nio_printf(tok.is_chat_v12 ? "\n[v1.2]> " : "\n> ");
-        } else {
-            nio_printf("\n[%s]> ", lang_code(active_lang));
+        UIAction act = ui_poll_input(&g_ui, prompt_buf, sizeof(prompt_buf));
+        if (act == UI_ACT_NONE) {
+            continue;
         }
-        nio_fflush(&console);
-
-        if (!nio_fgets(prompt_buf, (int)sizeof(prompt_buf), &console)) {
-            nio_printf("\n");
+        if (act == UI_ACT_QUIT) {
+            break;
+        }
+        if (act == UI_ACT_CLEAR) {
+            ui_clear_msgs(&g_ui);
+            add_welcome_msg(&g_ui, &model, &tok, active_lang);
+            ui_render(&g_ui);
+            continue;
+        }
+        if (act == UI_ACT_SWITCH_LANG) {
+            LangPack target = (active_lang == LANG_FR) ? LANG_EN : LANG_FR;
+            handle_switch_lang(&active_lang, target, &model, &state, &tok, &g_ui);
+            continue;
+        }
+        if (act == UI_ACT_DEMO) {
+            const char *demo_user = (active_lang == LANG_FR)
+                ? "U = ? si R = 100 ohm, I = 1 A"
+                : "R = 100 ohms, I = 1 amp, V = ?";
+            const char *demo_p = tok.is_chat_v12
+                ? (active_lang == LANG_FR
+                       ? "<|user|>R = ? si U = 9 V, I = 30 mA<|assistant|>"
+                       : DEMO_PROMPT_V12)
+                : lang_demo_prompt(active_lang);
+            if (tok.is_chat_v12 && active_lang == LANG_FR) {
+                demo_user = "R = ? si U = 9 V, I = 30 mA";
+            }
+            run_generation(&model, &state, &tok, &g_ui, demo_user, demo_p);
             continue;
         }
 
@@ -2049,75 +2238,53 @@ int main(void) {
         if (cmd[0] == '\0') {
             continue;
         }
-
         if (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0) {
             break;
+        } else if (strcmp(cmd, "/clear") == 0) {
+            ui_clear_msgs(&g_ui);
+            add_welcome_msg(&g_ui, &model, &tok, active_lang);
+            ui_render(&g_ui);
         } else if (strncmp(cmd, "/lang", 5) == 0 &&
                    (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
             char *arg = trim_whitespace(cmd + 5);
-            LangPack target;
             if (strcmp(arg, "en") == 0 || strcmp(arg, "EN") == 0) {
-                target = LANG_EN;
+                handle_switch_lang(&active_lang, LANG_EN, &model, &state, &tok, &g_ui);
             } else if (strcmp(arg, "fr") == 0 || strcmp(arg, "FR") == 0) {
-                target = LANG_FR;
+                handle_switch_lang(&active_lang, LANG_FR, &model, &state, &tok, &g_ui);
             } else {
-                nio_printf("Usage: /lang <en|fr> (current: %s)\n", lang_code(active_lang));
-                nio_fflush(&console);
-                continue;
-            }
-
-            if (target == active_lang) {
-                nio_printf("Already using %s.\n", lang_code(active_lang));
-                nio_fflush(&console);
-                continue;
-            }
-
-            if (!lang_pack_available(target)) {
-                nio_printf("ERROR: %s pack missing under /documents/nspire-llm/%s/\n",
-                           lang_code(target), (target == LANG_EN) ? "en" : "fr");
-                nio_fflush(&console);
-                continue;
-            }
-
-            /* Free current model & RunState first to stay within 24 MB heap limit. */
-            free_run_state(&state);
-            free_tokenizer(&tok);
-            free_model(&model);
-
-            if (load_language_pack(target, &model, &state, &tok, &console)) {
-                active_lang = target;
-                nio_printf("Switched to %s.\n", lang_code(active_lang));
-                nio_fflush(&console);
-            } else {
-                nio_printf("Failed to switch; restoring %s...\n", lang_code(active_lang));
-                if (!load_language_pack(active_lang, &model, &state, &tok, &console)) {
-                    nio_printf("ERROR: Could not restore %s!\n", lang_code(active_lang));
-                    exit_pause(&console);
-                    return 1;
-                }
+                ui_add_msg(&g_ui, 1, "Usage: /lang <en|fr>");
+                ui_render(&g_ui);
             }
         } else if (strcmp(cmd, "/demo") == 0) {
             const char *demo_p = tok.is_chat_v12 ? DEMO_PROMPT_V12 : lang_demo_prompt(active_lang);
-            run_generation(&model, &state, &tok, &console, demo_p);
+            run_generation(&model, &state, &tok, &g_ui, "Demo STEM", demo_p);
+        } else if (cmd[0] == '=') {
+            char *expr = trim_whitespace(cmd + 1);
+            if (expr[0] == '\0') {
+                ui_add_msg(&g_ui, 1, "Usage: = <expression>");
+                ui_render(&g_ui);
+            } else {
+                run_direct_calc(&g_ui, cmd, expr);
+            }
         } else if (strncmp(cmd, "/calc", 5) == 0 &&
                    (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
             char *expr = trim_whitespace(cmd + 5);
             if (expr[0] == '\0') {
-                nio_printf("Usage: /calc <arithmetic expression>\n");
-                nio_fflush(&console);
+                ui_add_msg(&g_ui, 1, "Usage: /calc <expression>");
+                ui_render(&g_ui);
             } else {
-                run_calc_command(&model, &state, &tok, &console, expr);
+                run_direct_calc(&g_ui, cmd, expr);
             }
         } else {
             format_stem_prompt(active_lang, &tok, cmd, formatted_prompt, sizeof(formatted_prompt));
-            run_generation(&model, &state, &tok, &console, formatted_prompt);
+            run_generation(&model, &state, &tok, &g_ui, cmd, formatted_prompt);
         }
     }
 
     free_run_state(&state);
     free_tokenizer(&tok);
     free_model(&model);
-    wait_no_key_pressed();
-    nio_free(&console);
+    ui_shutdown(&g_ui);
     return 0;
 }
+#endif /* NSPIRE_HOST_TEST */

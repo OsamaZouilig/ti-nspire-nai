@@ -94,17 +94,30 @@ Option B — Anglais + Français côte à côte (pour basculer avec `/lang`) :
 
 4. Ouvre `/documents/nspire-llm/nspire_llm.tns` sur ta calculatrice (choisis `[1] English` ou `[2] Francais` si les deux packs sont présents) et pose tes questions de maths, physique, chimie, électronique ou réseaux !
 
-Commandes dans l'application
+Commandes et contrôles `v1.3` dans l'application
 
-/lang en ou /lang fr — Basculer entre l'anglais et le français à la volée (lorsque les packs `en/` et `fr/` sont installés)
+`= <expr>` ou `/calc <expr>` — Évaluation mathématique C directe instantanée en `0 ms` (contourne l'inférence LLM et affiche une pilule de résultat inspectable)
 
-/calc <expr> — Tester directement l'évaluateur mathématique C intégré
+`MENU` — Ouvrir le menu d'insertion rapide STEM (`R = ? si U = , I = `, `f = ? si T =  ms`, `P = ? si U = , I = `, suffixes d'unités, `/demo`, changement de langue) avec placement intelligent du curseur
 
-/demo — Lancer une question d'exemple intégrée
+`VAR` — Afficher ou masquer le tiroir de détail `<calc>` (`C: expr = result`) dans les bulles de l'IA
 
-/quit — Quitter et revenir à l'OS TI-Nspire
+`TAB` (ou `/lang en`, `/lang fr`) — Basculer entre l'anglais et le français à la volée (lorsque les packs `en/` et `fr/` sont installés)
 
-Maintenir ESC pendant qu'il écrit pour arrêter la génération
+`Haut` / `Bas` — Faire défiler la discussion ; `Gauche` / `Droite` — déplacer le curseur de saisie
+
+`/demo` — Lancer une question d'exemple intégrée ; `/clear` — effacer la discussion ; `/quit` — revenir à l'OS TI-Nspire
+
+Appuyer sur `ESC` pendant la génération pour l'interrompre immédiatement (la vitesse `tok/s` en direct s'affiche en haut à droite)
+
+Limites connues et bonnes pratiques
+
+Évalué sur une batterie de 42 questions inédites / hors-distribution (23 en anglais + 19 en français) :
+
+- **Portée STEM en une étape :** Le modèle de `18,42M` paramètres excelle sur les questions canoniques de physique, électronique, chimie et algèbre en une étape (`Var = val unite` ou modèles via `MENU`). Ce n'est **pas** un solveur de problèmes multi-étapes (enchaîner plusieurs formules comme *résistance série -> courant -> puissance* ou *F=ma -> distance* peut perdre des variables) et ce n'est **pas** un CAS symbolique généraliste (nombres complexes, trigonométrie arbitraire, dérivées composées).
+- **Sensibilité au format du prompt :** Utilise une notation claire avec espaces et unités SI (`U = 5 V, I = 500 mA` plutôt que `5v 500ma`) ou insère directement un modèle structuré via la touche `MENU` (curseur placé au premier paramètre).
+- **Refus conservateurs hors SFT :** Le conditionnement de périmètre (Stage 2 SFT) refuse proprement les questions hors-sujet, mais peut aussi décliner des constantes physiques ou faits scientifiques généraux absents du SFT (ex. vitesse de la lumière, biologie, trigonométrie).
+- **Contrôles de sécurité intégrés :** `ESC` stoppe la génération instantanément ; un **garde-fou contre les boucles `<calc>` imbriquées** interrompt automatiquement les répétitions dégénérées (`[loop stopped]`) ; et le préfixe `= <expr>` (ou `/calc <expr>`) exécute le calcul natif en C sans solliciter le réseau de neurones.
 
 Compiler le projet soi-même
 
@@ -142,7 +155,7 @@ Prochaines étapes
 
 [x] Publier le modèle français `v1.2` (`nspire-llm-v1.2-fr.zip`) — 18,42M de paramètres entraînés sur 3,5B tokens STEM français (corpus 7,15B) + SFT rééquilibré 50/50 `<calc>` / formules directes
 
-[ ] Créer une interface graphique de chat native via `lcd_blit` (`v1.3`) pour remplacer la console texte basique
+[x] Créer une interface graphique de chat native via `lcd_blit` (`v1.3` — bulles RGB565 320x240, pilules `<calc>`, tiroir `VAR`, modèles `MENU` avec curseur intelligent, calcul direct `= <expr>`, garde-fou `<calc>`, télémétrie `tok/s` en direct)
 
 [ ] Ajouter la quantification 4 bits (`Q4_0`, `v2.0`) pour faire tenir de plus gros modèles en RAM
 
