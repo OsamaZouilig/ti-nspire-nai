@@ -51,7 +51,7 @@
 #define Q4_GROUP_SIZE   32
 
 #define MAX_SEQ_LEN     256
-#define MAX_GEN_TOKENS  128
+#define MAX_GEN_TOKENS  256
 #define DEMO_PROMPT_EN \
     "Q: A 12V source feeds a 470 ohm and 1000 ohm resistor in series. Find the current.\nA:"
 #define DEMO_PROMPT_FR \
@@ -244,6 +244,7 @@ typedef struct {
     float  *value_scales;/* [n_layers * seq_len] per-token V dequant scale */
     float  *rope_cos;    /* [seq_len * (head_size / 2)] precomputed cos */
     float  *rope_sin;    /* [seq_len * (head_size / 2)] precomputed sin */
+    int     kv_pos;      /* current KV cache position (reset per turn) */
 } RunState;
 
 typedef struct {
@@ -752,6 +753,25 @@ static int alloc_run_state(RunState *s, const Q8Header *p) {
         }
     }
     return 1;
+}
+
+static void reset_kv_cache(RunState *s, const Q8Header *p) {
+    if (!s) {
+        return;
+    }
+    s->kv_pos = 0;
+    if (!p) {
+        return;
+    }
+    int kv_dim = (p->n_heads > 0) ? ((p->dim * p->n_kv_heads) / p->n_heads) : 0;
+    size_t kv_cache_elems = (size_t)p->n_layers * (size_t)p->seq_len * (size_t)kv_dim;
+    size_t kv_scale_elems = (size_t)p->n_layers * (size_t)p->seq_len;
+    size_t att_elems = (size_t)p->n_heads * (size_t)p->seq_len;
+    if (s->key_cache)    memset(s->key_cache, 0, kv_cache_elems * sizeof(int8_t));
+    if (s->key_scales)   memset(s->key_scales, 0, kv_scale_elems * sizeof(float));
+    if (s->value_cache)  memset(s->value_cache, 0, kv_cache_elems * sizeof(int8_t));
+    if (s->value_scales) memset(s->value_scales, 0, kv_scale_elems * sizeof(float));
+    if (s->att)          memset(s->att, 0, att_elems * sizeof(float));
 }
 
 /* =========================================================================
@@ -2152,6 +2172,8 @@ static int handle_in_calc_piece(Model *m, RunState *s, const Tokenizer *tok,
 
 static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                            UIState *ui, const char *display_user, const char *prompt) {
+    reset_kv_cache(s, &m->cfg);
+
     int prompt_tokens[MAX_SEQ_LEN];
     int num_prompt = encode_text(tok, prompt, 1, tok->is_chat_v12 ? 0 : 1,
                                  prompt_tokens, MAX_SEQ_LEN - 1);
@@ -2168,15 +2190,15 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     ui_render(ui);
 
     int steps = m->cfg.seq_len;
-    if (steps > num_prompt + MAX_GEN_TOKENS) {
-        steps = num_prompt + MAX_GEN_TOKENS;
+    if (steps > MAX_SEQ_LEN) {
+        steps = MAX_SEQ_LEN;
     }
 
     NspireTimer timer;
     nspire_timer_start(&timer);
 
     int token = prompt_tokens[0];
-    int pos = 0;
+    s->kv_pos = 0;
     int gen_count = 0;
     int aborted = 0;
 
@@ -2186,18 +2208,18 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     char calc_expr_buf[CALC_MAX_EXPR + 16] = {0};
     size_t calc_len = 0;
 
-    while (pos < steps) {
+    while (s->kv_pos < steps) {
         if (ui_check_gen_keys(ui)) {
             aborted = 1;
             break;
         }
 
-        float *logits = forward(m, s, token, pos);
-        pos++;
+        float *logits = forward(m, s, token, s->kv_pos);
+        s->kv_pos++;
 
         int next;
-        if (pos < num_prompt) {
-            next = prompt_tokens[pos];
+        if (s->kv_pos < num_prompt) {
+            next = prompt_tokens[s->kv_pos];
             token = next;
             continue;
         }
@@ -2227,7 +2249,7 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                                       tail_buf, sizeof(tail_buf), pending_tag,
                                       sizeof(pending_tag), calc_expr_buf,
                                       sizeof(calc_expr_buf), &calc_len,
-                                      &pos, steps, &token, &gen_count,
+                                      &s->kv_pos, steps, &token, &gen_count,
                                       &timer, &aborted)) {
                 break;
             }
@@ -2369,7 +2391,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
     char l1[64], l2[64];
     snprintf(l1, sizeof(l1), "Loading [%s] model...", lang_code(lang));
     snprintf(l2, sizeof(l2), "Arch: %s %s", BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
-    ui_draw_splash(ui, "v2.0 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
+    ui_draw_splash(ui, "v2.1 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
 
     if (!load_model(mpath, m)) {
         ui_draw_splash(ui, "ERROR", "Failed to load model binary", mpath, "Press any key to exit");
@@ -2381,7 +2403,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
              (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
              m->is_q4 ? "Q4_0" : "Q8_0");
     snprintf(l2, sizeof(l2), "Mode: %s", load_mode_name(m->load_mode));
-    ui_draw_splash(ui, "v2.0 RGB565", l1, l2, "Loading BPE tokenizer...");
+    ui_draw_splash(ui, "v2.1 RGB565", l1, l2, "Loading BPE tokenizer...");
 
     if (!load_tokenizer(tpath, tok, m->cfg.vocab_size)) {
         ui_draw_splash(ui, "ERROR", "Failed to load tokenizer.bin.tns", tpath, "Press any key to exit");
@@ -2438,10 +2460,11 @@ static void format_stem_prompt(LangPack lang, const Tokenizer *tok,
 static void add_welcome_msg(UIState *ui, const Model *m, const Tokenizer *tok, LangPack lang) {
     char msg[240];
     snprintf(msg, sizeof(msg),
-             "Loaded %s (%s, dim=%ld L=%ld %s, %s). Keys: MENU=STEM, VAR=calc, TAB=EN/FR, Up/Dn=scroll.",
+             "Loaded %s (%s, dim=%ld L=%ld %s, %s). Keys: MENU=STEM, VAR=calc, TAB=EN/FR, DOC=clear, Up/Dn=scroll.",
              lang_code(lang), m->is_q4 ? "Q4_0" : "Q8_0",
              (long)m->cfg.dim, (long)m->cfg.n_layers,
-             load_mode_name(m->load_mode), tok->is_chat_v12 ? "v1.2" : "legacy");
+             load_mode_name(m->load_mode),
+             tok->is_chat_v12 ? (m->is_q4 ? "v2.1" : "v1.2") : "legacy");
     ui_add_msg(ui, 1, msg);
 }
 
@@ -2461,6 +2484,7 @@ static void handle_switch_lang(LangPack *active_lang, LangPack target,
 
     if (load_language_pack(target, model, state, tok, ui)) {
         *active_lang = target;
+        reset_kv_cache(state, &model->cfg);
         ui_add_msg(ui, 1, (target == LANG_FR) ? "Mode Francais actif." : "English mode active.");
         char idle_st[32];
         format_idle_status(model, idle_st, sizeof(idle_st));
@@ -2489,7 +2513,7 @@ int main(void) {
     }
 
     if (!detect_startup_language(&active_lang)) {
-        ui_draw_splash(&g_ui, "v1.3 ERROR",
+        ui_draw_splash(&g_ui, "v2.1 ERROR",
                        "No model pack found under",
                        "/documents/nspire-llm/ (or en/, fr/)",
                        "Press any key to exit");
@@ -2521,6 +2545,7 @@ int main(void) {
             break;
         }
         if (act == UI_ACT_CLEAR) {
+            reset_kv_cache(&state, &model.cfg);
             ui_clear_msgs(&g_ui);
             add_welcome_msg(&g_ui, &model, &tok, active_lang);
             ui_render(&g_ui);
@@ -2554,6 +2579,7 @@ int main(void) {
         if (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0) {
             break;
         } else if (strcmp(cmd, "/clear") == 0) {
+            reset_kv_cache(&state, &model.cfg);
             ui_clear_msgs(&g_ui);
             add_welcome_msg(&g_ui, &model, &tok, active_lang);
             ui_render(&g_ui);

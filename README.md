@@ -18,19 +18,19 @@ Each language model goes through **3.50B tokens of Warmup-Stable-Decay (WSD) STE
 2. Calculate Natively: As soon as the C runtime sees `<calc>`, it pauses token generation, solves the arithmetic expression directly on the calculator's CPU, and renders an interactive inline pill (`[ 300 > ]`) inside the chat bubble—press `VAR` at any time to toggle the inset derivation drawer (`C: 9 / (30 / 1000) = 300`).
 3. Keep Talking: The exact numerical result (`= 300</calc>`) is re-tokenized and fed back through the model's KV cache so it finishes the answer cleanly (`ohm.`).
 
-## `v2.0` Architecture, Quantization & Hardware Benchmarks
+## `v2.1` Architecture, Quantization & Hardware Benchmarks
 
-All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.0` targets **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) and remains source-compatible with original **TI-Nspire CX / CX CAS** (`CX2=0`).
+All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.1` targets **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) and remains source-compatible with original **TI-Nspire CX / CX CAS** (`CX2=0`). It uses the trained `v2.0` `35.93M` `Q4_0` models directly with an upgraded C runtime (zero model retraining needed).
 
 | Calculator Model | CPU Clock | Max Contiguous `malloc()` | Raw `INT8` MatMul (`512x512`) | Est. 15M LLM / Measured Speed |
 | --- | --- | --- | --- | --- |
 | **TI-Nspire CX CAS** *(Nover 3 overclocked)* | ~220–240 MHz *(stock 132 MHz)* | ~24 MB | **20.59 MMAC/s** *(baseline)* | **~0.93–1.66 tok/s** *(`v1.0`)* |
 | **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(stock)* | **22 MB** (`23,068,672` B, `errs=0`, checksum `0x338578C4`) | **48.14 MMAC/s** *(262,144,000 MACs in 5,445 ms, 178,433 ticks @ 32,768 Hz, `CX2=1` `SMLABB` — up from 35.54 MMAC/s / 7,375 ms)* | **1.60 tok/s** *(est. 15M-param @ ~30M MACs/tok; `v1.0` baseline 1.10 tok/s)* |
 
-> **Notes (`v2.0` Runtime, Model & Training Specs):**
+> **Notes (`v2.1` Runtime, Model & Training Specs):**
 > - **Architecture:** `35.93M` parameters (`35,926,528`; `dim=512`, `hidden_dim=1408`, `12` layers, `8` attention heads, `2` KV heads with 4:1 GQA, `V=4096` Byte-Level BPE tokenizer, `seq=256`, tied embeddings) — nearly 2x the parameters of `v1.2` (`18.42M`) in slightly less RAM.
 > - **Quantization & Footprint (`NSQ4` / `Q4_0`):** `18` B per `32`-weight block (`uint16_t` FP16 scale + `16` packed nibble bytes = `0.5625` B/weight). `model_q4.bin.tns` is **`19.31 MiB`** (`20,252,716` B) + `50–53 KB` `tokenizer.bin.tns` (`54,236` B EN / `51,296` B FR), for a total estimated CX II RAM footprint of **`~20.44 MiB`** (`< 22 MiB` heap ceiling). Preloads into a single contiguous RAM block (`[RAM preload]`) with per-tensor RAM and flash-streaming fallbacks, and stays backwards-compatible with `v1.2` `NSQ8` (`model_q8.bin.tns`).
-> - **`v2.0` C Engine & Native UI (`nspire-llm/main.c`, `ui.c`, `ui.h`):** `160,184` B `nspire_llm.tns` featuring zero-spill pipelined ARMv5TE `SMLABB` 2-row tiled `Q4_0` and `Q8_0` dot-product kernels (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), native `320x240` RGB565 `lcd_blit` rounded-bubble chat UI, inline `[ result > ]` pills, `VAR` derivation drawer, `MENU` smart-cursor templates, `= <expr>` instant C math, nested-`<calc>` loop guard (`[loop stopped]`), live `tok/s` & `RAM 19.3M` status telemetry, and automatic `EN 37M` / `FR 37M` (`NSQ4`) or `EN 18.4M` / `FR 18.4M` (`NSQ8`) header badges.
+> - **`v2.1` C Engine & Native UI (`nspire-llm/main.c`, `ui.c`, `ui.h`):** `160,976` B `nspire_llm.tns` featuring zero-spill pipelined ARMv5TE `SMLABB` 2-row tiled `Q4_0` and `Q8_0` dot-product kernels (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **per-turn KV cache reset** (`kv_pos = 0` at every new prompt so each question gets the full `256`-token context window while keeping visual chat scrollback intact), `DOC` key quick-clear, clean KV reset on `TAB` language switch, native `320x240` RGB565 `lcd_blit` rounded-bubble chat UI, inline `[ result > ]` pills, `VAR` derivation drawer, `MENU` smart-cursor templates, `= <expr>` instant C math, nested-`<calc>` loop guard (`[loop stopped]`), live `tok/s` & `RAM 19.3M` status telemetry, and automatic `EN 37M` / `FR 37M` (`NSQ4`) or `EN 18.4M` / `FR 18.4M` (`NSQ8`) header badges.
 > - **Training (`v2.0`):** `3.50B`-token WSD STEM pretraining (`53,400` steps on RunPod NVIDIA RTX PRO 6000 Blackwell; EN `val_core=1.7880`, `val_avg=1.8317`; FR `val_core=2.3407`, `val_avg=2.3386`) + Stage 2 `Q4_0` STE-QAT SFT (early stop at step `800`: EN `val_loss=0.0021`, FR `val_loss=0.0029`).
 > - Earlier CX CAS numbers (`20.59 MMAC/s`, `~0.93–1.66 tok/s`) were measured with **Nover 3 overclocking active (~220–240 MHz)** rather than stock 132 MHz.
 
@@ -78,13 +78,13 @@ What's in This Repo
 
 `trainer/` — Python training & export pipelines (`trainer/v20/` contains the `v2.0` `35.93M` architecture `model_v2.py`, WSD pretrainer `train_wsd_v2.py`, OOD-hardened STE-QAT EN/FR SFT scripts `sft_v2_en.py` / `sft_v2_fr.py`, and `Q4_0` packager `export_v20.py`; `trainer/v12/` and legacy `trainer/` scripts remain preserved)
 
-How to Install & Run (Prebuilt Zip — `v2.0`)
+How to Install & Run (Prebuilt Zip — `v2.1`)
 
-- **English `v2.0` (`nspire-llm-v2.0-en.zip`, `18.06 MiB`)** and **French `v2.0` (`nspire-llm-v2.0-fr.zip`, `18.04 MiB`)** each bundle `nspire_llm.tns`, `bench.tns`, `model_q4.bin.tns` (`19.31 MiB`), and `tokenizer.bin.tns`.
+- **English `v2.1` (`nspire-llm-v2.1-en.zip`, `18.01 MiB`)** and **French `v2.1` (`nspire-llm-v2.1-fr.zip`, `18.00 MiB`)** each bundle the updated `v2.1` `nspire_llm.tns` (`160,976` B), `bench.tns`, and the trained `v2.0` `model_q4.bin.tns` (`19.31 MiB`) + `tokenizer.bin.tns`.
 - `nspire_llm.tns` automatically prefers `model_q4.bin.tns` (`v2.0` `37M`) and remains backwards-compatible with `v1.2` `model_q8.bin.tns` (`18.4M`).
 
 1. Make sure Ndless is installed and active on your TI-Nspire CX / CX II CAS.
-2. Download `nspire-llm-v2.0-en.zip` and/or `nspire-llm-v2.0-fr.zip` from the Releases page and unzip on your computer.
+2. Download `nspire-llm-v2.1-en.zip` and/or `nspire-llm-v2.1-fr.zip` from the Releases page and unzip on your computer.
 3. Choose **single-language** (root) or **dual-language** (`en/` + `fr/`) installation under `/documents/nspire-llm/` (using TI-Nspire Computer Link, nLink, or TILP):
 
 Option A — Single language (all 4 files in root):
@@ -113,19 +113,21 @@ Option B — Both English & French side-by-side (for `TAB` / `/lang` switching):
 
 4. Open `/documents/nspire-llm/nspire_llm.tns` on your calculator (`[1] English` or `[2] Francais` when both packs are present) and ask any math, physics, chemistry, electronics, or IPv4 question!
 
-Commands & `v2.0` UI Controls Inside the App
+Commands & `v2.1` UI Controls Inside the App
 
 `= <expr>` or `/calc <expr>` — Instant `0 ms` direct C math evaluation (bypasses LLM inference and displays an inspectable result pill)
 
-`MENU` — Open the STEM quick-insert menu (`R = ? if V = , I = `, `f = ? if T =  ms`, `P = ? if V = , I = `, unit suffixes, `/demo`, language toggle) with smart cursor placement at the first blank parameter
+`MENU` — Open the STEM quick-insert menu (`R = ? if V = , I = `, `f = ? if T =  ms`, `P = ? if V = , I = `, unit suffixes, `/demo`, language toggle, clear chat) with smart cursor placement at the first blank parameter
 
 `VAR` — Toggle the inset `<calc>` derivation drawer (`C: expr = result`) inside AI bubbles
 
-`TAB` (or `/lang en`, `/lang fr`) — Switch between English and French on the fly (when both `en/` and `fr/` packs are installed)
+`TAB` (or `/lang en`, `/lang fr`) — Switch between English and French on the fly (when both `en/` and `fr/` packs are installed) and reset KV cache state cleanly
+
+`DOC` (or `/clear`) — Clear visual chat history and reset KV cache (`kv_pos = 0`)
 
 `Up` / `Down` — Scroll the chat history; `Left` / `Right` — move the input cursor
 
-`/demo` — Run a built-in example question; `/clear` — clear chat history; `/quit` — exit back to the TI-Nspire OS
+`/demo` — Run a built-in example question; `/quit` — exit back to the TI-Nspire OS
 
 Press `ESC` while generating to abort immediately (live `tok/s` telemetry, idle `RAM 19.3M`, and tier badge `EN 37M` / `FR 37M` are shown in the top status bar)
 
@@ -175,7 +177,9 @@ What's Next
 
 [x] Ship unified **`v2.0`** (`Q4_0` 4-bit quantization + zero-spill `SMLABB` `matmul_q4` + `35.93M` `Q4_0` STE-QAT EN & FR models reaching `25/26` EN / `22/23` FR OOD + native RGB565 UI)
 
-[ ] Benchmark live on-device `v2.0` `35.93M` `Q4_0` `tok/s` on physical TI-Nspire CX II-T CAS hardware
+[x] Ship **`v2.1`** runtime update (per-question `256`-token KV cache reset while preserving visual chat scrollback & `VAR` drawers + `DOC` quick-clear + clean KV reset on `TAB`)
+
+[ ] Benchmark live on-device `v2.1` `35.93M` `Q4_0` `tok/s` on physical TI-Nspire CX II-T CAS hardware
 
 [ ] Explore multi-turn conversation history & longer context windows within the `22 MiB` heap budget
 

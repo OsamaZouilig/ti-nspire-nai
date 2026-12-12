@@ -282,7 +282,7 @@ void ui_draw_splash(UIState *ui, const char *title,
     draw_round_rect(ui->fb, 32, 60, 48, 16, 2,
                     COL_BADGE_BG, COL_BADGE_BG, 0, LCD_H);
     draw_text(ui->fb, 38, 65, "nAI", COL_HEADER_TEXT, 0, LCD_H);
-    draw_text(ui->fb, 88, 65, title ? title : "v2.0", COL_HEADER_TEXT, 0, LCD_H);
+    draw_text(ui->fb, 88, 65, title ? title : "v2.1", COL_HEADER_TEXT, 0, LCD_H);
     fill_rect(ui->fb, 32, 82, 256, 1, COL_HEADER_BORDER, 0, LCD_H);
 
     if (line1) draw_text(ui->fb, 32, 96, line1, COL_AI_TEXT, 0, LCD_H);
@@ -644,7 +644,7 @@ static const MenuItem MENU_EN[UI_MENU_ITEMS] = {
     {"Run /demo prompt",           NULL,                 -1, UI_ACT_DEMO,        0},
     {"Toggle calc drawer [VAR]",   NULL,                 -1, UI_ACT_NONE,        1},
     {"Switch EN / FR [TAB]",       NULL,                 -1, UI_ACT_SWITCH_LANG, 0},
-    {"Clear chat history",         NULL,                 -1, UI_ACT_CLEAR,       0},
+    {"Clear chat history [DOC]",   NULL,                 -1, UI_ACT_CLEAR,       0},
     {"Exit nAI",                   NULL,                 -1, UI_ACT_QUIT,        0}
 };
 
@@ -658,7 +658,7 @@ static const MenuItem MENU_FR[UI_MENU_ITEMS] = {
     {"Lancer /demo",               NULL,                 -1, UI_ACT_DEMO,        0},
     {"Details calcul [VAR]",       NULL,                 -1, UI_ACT_NONE,        1},
     {"Changer FR / EN [TAB]",      NULL,                 -1, UI_ACT_SWITCH_LANG, 0},
-    {"Effacer la discussion",      NULL,                 -1, UI_ACT_CLEAR,       0},
+    {"Effacer discussion [DOC]",   NULL,                 -1, UI_ACT_CLEAR,       0},
     {"Quitter nAI",                NULL,                 -1, UI_ACT_QUIT,        0}
 };
 
@@ -673,7 +673,7 @@ static void render_header(UIState *ui) {
     fill_rect(ui->fb, 0, 0, LCD_W, HEADER_H - 1, COL_HEADER_BG, 0, HEADER_H);
     fill_rect(ui->fb, 0, HEADER_H - 1, LCD_W, 1, COL_HEADER_BORDER, 0, HEADER_H);
 
-    draw_text(ui->fb, 6, 6, "nAI v2.0", COL_HEADER_TEXT, 0, HEADER_H);
+    draw_text(ui->fb, 6, 6, "nAI v2.1", COL_HEADER_TEXT, 0, HEADER_H);
 
     int badge_w = (int)strlen(ui->lang_badge) * FONT_CELL_W + 8;
     draw_round_rect(ui->fb, 58, 3, badge_w, 13, 2,
@@ -937,7 +937,7 @@ void ui_select_menu_item(UIState *ui, int idx, UIAction *out_act) {
 }
 
 UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
-    static int prev_var = 0, prev_menu = 0, prev_tab = 0;
+    static int prev_var = 0, prev_menu = 0, prev_tab = 0, prev_doc = 0;
     static int prev_esc = 0, prev_enter = 0, prev_up = 0, prev_down = 0;
     static int prev_left = 0, prev_right = 0;
     static int prev_char = 0;
@@ -952,6 +952,7 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     int cur_var = isKeyPressed(KEY_NSPIRE_VAR) ? 1 : 0;
     int cur_menu = isKeyPressed(KEY_NSPIRE_MENU) ? 1 : 0;
     int cur_tab = isKeyPressed(KEY_NSPIRE_TAB) ? 1 : 0;
+    int cur_doc = isKeyPressed(KEY_NSPIRE_DOC) ? 1 : 0;
     int cur_esc = isKeyPressed(KEY_NSPIRE_ESC) ? 1 : 0;
     int cur_enter = (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_RET)) ? 1 : 0;
     int cur_up = isKeyPressed(KEY_NSPIRE_UP) ? 1 : 0;
@@ -975,6 +976,10 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
 
     if (cur_tab && !prev_tab && !ui->menu_open) {
         act = UI_ACT_SWITCH_LANG;
+    }
+
+    if (cur_doc && !prev_doc && !ui->menu_open && act == UI_ACT_NONE) {
+        act = UI_ACT_CLEAR;
     }
 
     if (cur_esc && !prev_esc) {
@@ -1083,6 +1088,7 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     prev_var = cur_var;
     prev_menu = cur_menu;
     prev_tab = cur_tab;
+    prev_doc = cur_doc;
     prev_esc = cur_esc;
     prev_enter = cur_enter;
     prev_up = cur_up;

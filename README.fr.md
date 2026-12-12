@@ -18,19 +18,19 @@ Chaque modèle de langue suit un **pré-entraînement WSD STEM sur 3,50 milliard
 2. Calculer en natif : Dès que le moteur C détecte `<calc>`, il met en pause la génération de texte, évalue l'expression directement sur le processeur de la calculatrice et affiche une pilule interactive (`[ 300 > ]`) dans la bulle — appuie sur `VAR` à tout moment pour ouvrir le tiroir de détail (`C: 9 / (30 / 1000) = 300`).
 3. Continuer la phrase : Le résultat exact (`= 300</calc>`) est re-tokenisé et réinjecté dans le cache KV du modèle pour qu'il termine sa réponse proprement (`ohm.`).
 
-## Architecture `v2.0`, Quantification et Benchmarks Matériels
+## Architecture `v2.1`, Quantification et Benchmarks Matériels
 
-Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — la version `v2.0` cible la **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) tout en restant compatible à la compilation avec les **TI-Nspire CX / CX CAS** d'origine (`CX2=0`).
+Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — la version `v2.1` cible la **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) tout en restant compatible à la compilation avec les **TI-Nspire CX / CX CAS** d'origine (`CX2=0`). Elle réutilise directement les modèles `v2.0` `35,93M` `Q4_0` avec un moteur C amélioré (aucun ré-entraînement requis).
 
 | Modèle de calculatrice | Fréquence CPU | Tas `malloc()` contigu max | MatMul `INT8` brut (`512x512`) | Vitesse LLM 15M estimée / mesurée |
 | --- | --- | --- | --- | --- |
 | **TI-Nspire CX CAS** *(overclockée via Nover 3)* | ~220–240 MHz *(132 MHz d'origine)* | ~24 Mo | **20,59 MMAC/s** *(base)* | **~0,93–1,66 tok/s** *(`v1.0`)* |
 | **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(fréquence d'origine)* | **22 Mo** (`23 068 672` o, `errs=0`, checksum `0x338578C4`) | **48,14 MMAC/s** *(262 144 000 MAC en 5 445 ms, 178 433 ticks @ 32 768 Hz, `CX2=1` `SMLABB` — contre 35,54 MMAC/s / 7 375 ms)* | **1,60 tok/s** *(estimés sur 15M à ~30M MAC/tok ; référence `v1.0` 1,10 tok/s)* |
 
-> **Précisions (`v2.0` Moteur, Modèle & Entraînement) :**
+> **Précisions (`v2.1` Moteur, Modèle & Entraînement) :**
 > - **Architecture :** `35,93M` de paramètres (`35 926 528` ; `dim=512`, `hidden_dim=1408`, `12` couches, `8` têtes d'attention, `2` têtes KV en GQA 4:1, tokenizer Byte-Level BPE `V=4096`, `seq=256`, embeddings partagés) — près de 2x la capacité de la `v1.2` (`18,42M`) dans un peu moins de RAM.
 > - **Quantification et empreinte (`NSQ4` / `Q4_0`) :** `18` octets par bloc de `32` poids (échelle FP16 `uint16_t` + `16` octets de quartets compactés = `0,5625` o/poids). `model_q4.bin.tns` pèse **`19,31 Mio`** (`20 252 716` o) + `50–53 Ko` pour `tokenizer.bin.tns` (`54 236` o EN / `51 296` o FR), soit une empreinte RAM totale estimée sur CX II de **`~20,44 Mio`** (`< 22 Mio`). Précharge tout le modèle en un bloc RAM contigu (`[RAM preload]`) avec repli par tenseur ou streaming flash, tout en restant rétrocompatible avec la `v1.2` `NSQ8` (`model_q8.bin.tns`).
-> - **Moteur C et interface native `v2.0` (`nspire-llm/main.c`, `ui.c`, `ui.h`) :** `nspire_llm.tns` (`160 184` o) doté de noyaux produit scalaire `Q4_0` et `Q8_0` ARMv5TE `SMLABB` tuilés sur 2 lignes sans débordement de pile (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), interface `lcd_blit` `320x240` RGB565 à bulles arrondies, pilules `[ result > ]`, tiroir `VAR`, modèles `MENU` à curseur intelligent, calcul C direct `= <expr>`, garde-fou `<calc>` (`[loop stopped]`), télémétrie `tok/s` & `RAM 19.3M` en direct et badges d'en-tête automatiques `EN 37M` / `FR 37M` (`NSQ4`) ou `EN 18.4M` / `FR 18.4M` (`NSQ8`).
+> - **Moteur C et interface native `v2.1` (`nspire-llm/main.c`, `ui.c`, `ui.h`) :** `nspire_llm.tns` (`160 976` o) doté de noyaux produit scalaire `Q4_0` et `Q8_0` ARMv5TE `SMLABB` tuilés sur 2 lignes sans débordement de pile (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **réinitialisation du cache KV par question** (`kv_pos = 0` à chaque nouveau prompt pour garantir la fenêtre complète de `256` tokens par requête tout en conservant l'historique visuel des bulles), effacement rapide via la touche `DOC`, réinitialisation propre du KV au changement de langue `TAB`, interface `lcd_blit` `320x240` RGB565 à bulles arrondies, pilules `[ result > ]`, tiroir `VAR`, modèles `MENU` à curseur intelligent, calcul C direct `= <expr>`, garde-fou `<calc>` (`[loop stopped]`), télémétrie `tok/s` & `RAM 19.3M` en direct et badges d'en-tête automatiques `EN 37M` / `FR 37M` (`NSQ4`) ou `EN 18.4M` / `FR 18.4M` (`NSQ8`).
 > - **Entraînement (`v2.0`) :** Pré-entraînement WSD STEM sur `3,50B` tokens (`53 400` étapes sur RunPod NVIDIA RTX PRO 6000 Blackwell ; EN `val_core=1,7880`, `val_avg=1,8317` ; FR `val_core=2,3407`, `val_avg=2,3386`) + SFT Stage 2 `Q4_0` STE-QAT (arrêt anticipé à l'étape `800` : EN `val_loss=0,0021`, FR `val_loss=0,0029`).
 > - Les mesures précédentes sur CX CAS (`20,59 MMAC/s`, `~0,93–1,66 tok/s`) ont été réalisées avec **l'overclocking Nover 3 actif (~220–240 MHz)** et non à 132 MHz d'origine.
 
@@ -78,13 +78,13 @@ Contenu du dépôt
 
 `trainer/` — Scripts Python d'entraînement et d'export (`trainer/v20/` contient l'architecture `v2.0` `35,93M` `model_v2.py`, le pré-entraînement WSD `train_wsd_v2.py`, les scripts SFT STE-QAT EN/FR renforcés OOD `sft_v2_en.py` / `sft_v2_fr.py` et l'exportateur `Q4_0` `export_v20.py` ; les scripts `trainer/v12/` et `trainer/` historiques sont conservés)
 
-Installation et utilisation (archive précompilée — `v2.0`)
+Installation et utilisation (archive précompilée — `v2.1`)
 
-- **Anglais `v2.0` (`nspire-llm-v2.0-en.zip`, `18,06 Mio`)** et **Français `v2.0` (`nspire-llm-v2.0-fr.zip`, `18,04 Mio`)** contiennent chacun `nspire_llm.tns`, `bench.tns`, `model_q4.bin.tns` (`19,31 Mio`) et `tokenizer.bin.tns`.
+- **Anglais `v2.1` (`nspire-llm-v2.1-en.zip`, `18,01 Mio`)** et **Français `v2.1` (`nspire-llm-v2.1-fr.zip`, `18,00 Mio`)** contiennent chacun l'exécutable mis à jour `nspire_llm.tns` (`160 976` o), `bench.tns`, et les poids `v2.0` `model_q4.bin.tns` (`19,31 Mio`) + `tokenizer.bin.tns`.
 - `nspire_llm.tns` charge automatiquement `model_q4.bin.tns` (`v2.0` `37M`) en priorité tout en restant rétrocompatible avec `model_q8.bin.tns` (`v1.2` `18,4M`).
 
 1. Assure-toi que Ndless est installé et actif sur ta TI-Nspire CX / CX II CAS.
-2. Télécharge `nspire-llm-v2.0-en.zip` et/ou `nspire-llm-v2.0-fr.zip` depuis la page Releases et décompresse l'archive sur ton ordinateur.
+2. Télécharge `nspire-llm-v2.1-en.zip` et/ou `nspire-llm-v2.1-fr.zip` depuis la page Releases et décompresse l'archive sur ton ordinateur.
 3. Choisis l'installation **monolingue** (à la racine) ou **bilingue côte à côte** (`en/` + `fr/`) dans `/documents/nspire-llm/` (via TI-Nspire Computer Link, nLink ou TILP) :
 
 Option A — Une seule langue (les 4 fichiers à la racine) :
@@ -96,7 +96,7 @@ Option A — Une seule langue (les 4 fichiers à la racine) :
 └── tokenizer.bin.tns
 ```
 
-*(Note : supprime ou vide les anciens sous-dossiers `en/` ou `fr/` si tu places la `v2.0` à la racine, car `nspire_llm.tns` vérifie `en/` et `fr/` avant la racine.)*
+*(Note : supprime ou vide les anciens sous-dossiers `en/` ou `fr/` si tu places la `v2.1` à la racine, car `nspire_llm.tns` vérifie `en/` et `fr/` avant la racine.)*
 
 Option B — Anglais + Français côte à côte (pour basculer avec `TAB` / `/lang`) :
 ```text
@@ -113,19 +113,21 @@ Option B — Anglais + Français côte à côte (pour basculer avec `TAB` / `/la
 
 4. Ouvre `/documents/nspire-llm/nspire_llm.tns` sur ta calculatrice (choisis `[1] English` ou `[2] Francais` si les deux packs sont présents) et pose tes questions de maths, physique, chimie, électronique ou réseaux !
 
-Commandes et contrôles UI `v2.0` dans l'application
+Commandes et contrôles UI `v2.1` dans l'application
 
 `= <expr>` ou `/calc <expr>` — Évaluation mathématique C directe instantanée en `0 ms` (contourne l'inférence LLM et affiche une pilule de résultat inspectable)
 
-`MENU` — Ouvrir le menu d'insertion rapide STEM (`R = ? si U = , I = `, `f = ? si T =  ms`, `P = ? si U = , I = `, suffixes d'unités, `/demo`, changement de langue) avec placement intelligent du curseur au premier paramètre
+`MENU` — Ouvrir le menu d'insertion rapide STEM (`R = ? si U = , I = `, `f = ? si T =  ms`, `P = ? si U = , I = `, suffixes d'unités, `/demo`, changement de langue, effacer) avec placement intelligent du curseur au premier paramètre
 
 `VAR` — Afficher ou masquer le tiroir de détail `<calc>` (`C: expr = result`) dans les bulles de l'IA
 
-`TAB` (ou `/lang en`, `/lang fr`) — Basculer entre l'anglais et le français à la volée (lorsque les packs `en/` et `fr/` sont installés)
+`TAB` (ou `/lang en`, `/lang fr`) — Basculer entre l'anglais et le français à la volée (lorsque les packs `en/` et `fr/` sont installés) et réinitialiser proprement le cache KV
+
+`DOC` (ou `/clear`) — Effacer l'historique visuel de discussion et réinitialiser le cache KV (`kv_pos = 0`)
 
 `Haut` / `Bas` — Faire défiler la discussion ; `Gauche` / `Droite` — déplacer le curseur de saisie
 
-`/demo` — Lancer une question d'exemple intégrée ; `/clear` — effacer la discussion ; `/quit` — revenir à l'OS TI-Nspire
+`/demo` — Lancer une question d'exemple intégrée ; `/quit` — revenir à l'OS TI-Nspire
 
 Appuyer sur `ESC` pendant la génération pour l'interrompre immédiatement (la vitesse `tok/s` en direct, l'empreinte `RAM 19.3M` et le badge `EN 37M` / `FR 37M` s'affichent dans la barre supérieure)
 
@@ -175,7 +177,9 @@ Prochaines étapes
 
 [x] Publier la **`v2.0` unifiée** (quantification 4 bits `Q4_0` + noyau `SMLABB` `matmul_q4` sans débordement + modèles EN & FR `35,93M` `Q4_0` STE-QAT à `25/26` EN et `22/23` FR OOD + interface RGB565)
 
-[ ] Mesurer la vitesse réelle `tok/s` de la `v2.0` `35,93M` `Q4_0` directement sur la TI-Nspire CX II-T CAS physique
+[x] Publier la mise à jour moteur **`v2.1`** (réinitialisation du cache KV sur `256` tokens par question en conservant l'historique visuel des bulles et les tiroirs `VAR` + effacement rapide `DOC` + reset KV sur `TAB`)
+
+[ ] Mesurer la vitesse réelle `tok/s` de la `v2.1` `35,93M` `Q4_0` directement sur la TI-Nspire CX II-T CAS physique
 
 [ ] Explorer la mémoire multi-tours et des fenêtres de contexte plus longues dans la limite de `22 Mio`
 
