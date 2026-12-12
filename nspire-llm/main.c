@@ -32,16 +32,23 @@
 #include <ctype.h>
 #include "ui.h"
 
-#define EN_MODEL_PATH      "/documents/nspire-llm/en/model_q8.bin.tns"
-#define EN_TOKENIZER_PATH  "/documents/nspire-llm/en/tokenizer.bin.tns"
-#define FR_MODEL_PATH      "/documents/nspire-llm/fr/model_q8.bin.tns"
-#define FR_TOKENIZER_PATH  "/documents/nspire-llm/fr/tokenizer.bin.tns"
-#define LEGACY_MODEL_PATH      "/documents/nspire-llm/model_q8.bin.tns"
-#define LEGACY_TOKENIZER_PATH  "/documents/nspire-llm/tokenizer.bin.tns"
+#define EN_MODEL_Q4_PATH      "/documents/nspire-llm/en/model_q4.bin.tns"
+#define EN_MODEL_Q8_PATH      "/documents/nspire-llm/en/model_q8.bin.tns"
+#define EN_TOKENIZER_PATH     "/documents/nspire-llm/en/tokenizer.bin.tns"
+#define FR_MODEL_Q4_PATH      "/documents/nspire-llm/fr/model_q4.bin.tns"
+#define FR_MODEL_Q8_PATH      "/documents/nspire-llm/fr/model_q8.bin.tns"
+#define FR_TOKENIZER_PATH     "/documents/nspire-llm/fr/tokenizer.bin.tns"
+#define LEGACY_MODEL_Q4_PATH  "/documents/nspire-llm/model_q4.bin.tns"
+#define LEGACY_MODEL_Q8_PATH  "/documents/nspire-llm/model_q8.bin.tns"
+#define LEGACY_TOKENIZER_PATH "/documents/nspire-llm/tokenizer.bin.tns"
 
 #define Q8_MAGIC        0x3851534E /* "NSQ8" */
 #define Q8_VERSION      1
 #define Q8_GROUP_SIZE   32
+
+#define Q4_MAGIC        0x3451534E /* "NSQ4" */
+#define Q4_VERSION      1
+#define Q4_GROUP_SIZE   32
 
 #define MAX_SEQ_LEN     256
 #define MAX_GEN_TOKENS  128
@@ -165,14 +172,24 @@ typedef struct {
 } Q8Header;
 
 typedef struct {
-    int8_t  *q;        /* [n_elems] symmetric INT8 weights */
-    int32_t *s;        /* [n_elems / 32] Q16.16 block max-abs scale */
+    uint16_t d;      /* IEEE-754 binary16 block scale (amax / 7.0) */
+    uint8_t  qs[16]; /* 32 packed nibbles: low=even, high=odd, signed=nibble-8 */
+} Q4Block;
+
+typedef char nsq4_block_size_check[(sizeof(Q4Block) == 18) ? 1 : -1] __attribute__((unused));
+
+typedef struct {
+    int8_t  *q;        /* [n_elems] symmetric INT8 weights (Q8_0) */
+    int32_t *s;        /* [n_elems / 32] Q16.16 block max-abs scale (Q8_0) */
+    Q4Block *q4;       /* [n_elems / 32] packed 4-bit blocks (Q4_0) */
+    int      is_q4;    /* 1 if Q4_0, 0 if Q8_0 */
     size_t   n_elems;
 } Q8Tensor;
 
 typedef struct {
     int8_t  *q;        /* [n_elems] dynamic INT8 activations */
     int32_t *s;        /* [n_elems / 32] Q16.16 block max-abs scale */
+    int32_t *sum8;     /* [n_elems / 32] 8 * sum(q[0..31]) for Q4_0 offset removal */
 } Q8Vec;
 
 typedef struct {
@@ -196,6 +213,7 @@ typedef enum {
 
 typedef struct {
     Q8Header      cfg;
+    int           is_q4;         /* 1 for NSQ4 (Q4_0), 0 for NSQ8 (Q8_0) */
     LoadMode      load_mode;
     uint8_t      *blob;          /* contiguous whole-model RAM buffer if preloaded */
     FILE         *stream_fp;     /* open model file handle in LOAD_MODE_STREAMING */
@@ -255,9 +273,21 @@ static int read_exact(FILE *f, void *dst, size_t bytes) {
     return fread(dst, 1, bytes, f) == bytes;
 }
 
-static int alloc_q8_tensor(Q8Tensor *t, size_t n_elems) {
+static int alloc_q_tensor(Q8Tensor *t, size_t n_elems, int is_q4) {
     size_t n_blocks = n_elems / Q8_GROUP_SIZE;
     t->n_elems = n_elems;
+    t->is_q4 = is_q4 ? 1 : 0;
+    t->q = NULL;
+    t->s = NULL;
+    t->q4 = NULL;
+    if (t->is_q4) {
+        t->q4 = (Q4Block *)malloc(n_blocks * sizeof(Q4Block));
+        if (!t->q4) {
+            t->n_elems = 0;
+            return 0;
+        }
+        return 1;
+    }
     t->q = (int8_t *)malloc(n_elems);
     t->s = (int32_t *)malloc(n_blocks * sizeof(int32_t));
     if (!t->q || !t->s) {
@@ -271,24 +301,30 @@ static int alloc_q8_tensor(Q8Tensor *t, size_t n_elems) {
     return 1;
 }
 
-static int read_q8_into(FILE *f, Q8Tensor *t) {
+static int read_q_into(FILE *f, Q8Tensor *t) {
     size_t n_blocks = t->n_elems / Q8_GROUP_SIZE;
+    if (t->is_q4) {
+        return read_exact(f, t->q4, n_blocks * sizeof(Q4Block));
+    }
     return read_exact(f, t->q, t->n_elems) &&
            read_exact(f, t->s, n_blocks * sizeof(int32_t));
 }
 
-static int read_q8_tensor(FILE *f, Q8Tensor *t, size_t n_elems) {
-    if (!alloc_q8_tensor(t, n_elems)) {
+static int read_q_tensor(FILE *f, Q8Tensor *t, size_t n_elems, int is_q4) {
+    if (!alloc_q_tensor(t, n_elems, is_q4)) {
         return 0;
     }
-    return read_q8_into(f, t);
+    return read_q_into(f, t);
 }
 
-static void free_q8_tensor(Q8Tensor *t) {
+static void free_q_tensor(Q8Tensor *t) {
     free(t->q);
     free(t->s);
+    free(t->q4);
     t->q = NULL;
     t->s = NULL;
+    t->q4 = NULL;
+    t->is_q4 = 0;
     t->n_elems = 0;
 }
 
@@ -297,27 +333,27 @@ static void free_layer_weights(LayerWeights *lw) {
     free(lw->rms_ffn);
     lw->rms_att = NULL;
     lw->rms_ffn = NULL;
-    free_q8_tensor(&lw->wq);
-    free_q8_tensor(&lw->wk);
-    free_q8_tensor(&lw->wv);
-    free_q8_tensor(&lw->wo);
-    free_q8_tensor(&lw->w1);
-    free_q8_tensor(&lw->w2);
-    free_q8_tensor(&lw->w3);
+    free_q_tensor(&lw->wq);
+    free_q_tensor(&lw->wk);
+    free_q_tensor(&lw->wv);
+    free_q_tensor(&lw->wo);
+    free_q_tensor(&lw->w1);
+    free_q_tensor(&lw->w2);
+    free_q_tensor(&lw->w3);
 }
 
-static int alloc_layer_weights(LayerWeights *lw, int dim, int hidden_dim, int kv_dim) {
+static int alloc_layer_weights(LayerWeights *lw, int dim, int hidden_dim, int kv_dim, int is_q4) {
     memset(lw, 0, sizeof(*lw));
     lw->rms_att = (float *)malloc((size_t)dim * sizeof(float));
     lw->rms_ffn = (float *)malloc((size_t)dim * sizeof(float));
     if (!lw->rms_att || !lw->rms_ffn ||
-        !alloc_q8_tensor(&lw->wq, (size_t)dim * (size_t)dim) ||
-        !alloc_q8_tensor(&lw->wk, (size_t)kv_dim * (size_t)dim) ||
-        !alloc_q8_tensor(&lw->wv, (size_t)kv_dim * (size_t)dim) ||
-        !alloc_q8_tensor(&lw->wo, (size_t)dim * (size_t)dim) ||
-        !alloc_q8_tensor(&lw->w1, (size_t)hidden_dim * (size_t)dim) ||
-        !alloc_q8_tensor(&lw->w2, (size_t)dim * (size_t)hidden_dim) ||
-        !alloc_q8_tensor(&lw->w3, (size_t)hidden_dim * (size_t)dim)) {
+        !alloc_q_tensor(&lw->wq, (size_t)dim * (size_t)dim, is_q4) ||
+        !alloc_q_tensor(&lw->wk, (size_t)kv_dim * (size_t)dim, is_q4) ||
+        !alloc_q_tensor(&lw->wv, (size_t)kv_dim * (size_t)dim, is_q4) ||
+        !alloc_q_tensor(&lw->wo, (size_t)dim * (size_t)dim, is_q4) ||
+        !alloc_q_tensor(&lw->w1, (size_t)hidden_dim * (size_t)dim, is_q4) ||
+        !alloc_q_tensor(&lw->w2, (size_t)dim * (size_t)hidden_dim, is_q4) ||
+        !alloc_q_tensor(&lw->w3, (size_t)hidden_dim * (size_t)dim, is_q4)) {
         free_layer_weights(lw);
         return 0;
     }
@@ -330,54 +366,71 @@ static int read_layer_weights_into(FILE *f, LayerWeights *lw,
     (void)kv_dim;
     return read_exact(f, lw->rms_att, (size_t)dim * sizeof(float)) &&
            read_exact(f, lw->rms_ffn, (size_t)dim * sizeof(float)) &&
-           read_q8_into(f, &lw->wq) &&
-           read_q8_into(f, &lw->wk) &&
-           read_q8_into(f, &lw->wv) &&
-           read_q8_into(f, &lw->wo) &&
-           read_q8_into(f, &lw->w1) &&
-           read_q8_into(f, &lw->w2) &&
-           read_q8_into(f, &lw->w3);
+           read_q_into(f, &lw->wq) &&
+           read_q_into(f, &lw->wk) &&
+           read_q_into(f, &lw->wv) &&
+           read_q_into(f, &lw->wo) &&
+           read_q_into(f, &lw->w1) &&
+           read_q_into(f, &lw->w2) &&
+           read_q_into(f, &lw->w3);
 }
 
-static size_t q8_tensor_bytes(size_t n_elems) {
-    return n_elems + (n_elems / Q8_GROUP_SIZE) * sizeof(int32_t);
+static size_t q_tensor_bytes(size_t n_elems, int is_q4) {
+    size_t n_blocks = n_elems / Q8_GROUP_SIZE;
+    if (is_q4) {
+        return n_blocks * sizeof(Q4Block);
+    }
+    return n_elems + n_blocks * sizeof(int32_t);
 }
 
-static size_t layer_disk_bytes(int dim, int hidden_dim, int kv_dim) {
+static size_t layer_disk_bytes(int dim, int hidden_dim, int kv_dim, int is_q4) {
     return 2u * (size_t)dim * sizeof(float) +
-           q8_tensor_bytes((size_t)dim * (size_t)dim) +
-           q8_tensor_bytes((size_t)kv_dim * (size_t)dim) +
-           q8_tensor_bytes((size_t)kv_dim * (size_t)dim) +
-           q8_tensor_bytes((size_t)dim * (size_t)dim) +
-           q8_tensor_bytes((size_t)hidden_dim * (size_t)dim) +
-           q8_tensor_bytes((size_t)dim * (size_t)hidden_dim) +
-           q8_tensor_bytes((size_t)hidden_dim * (size_t)dim);
+           q_tensor_bytes((size_t)dim * (size_t)dim, is_q4) +
+           q_tensor_bytes((size_t)kv_dim * (size_t)dim, is_q4) +
+           q_tensor_bytes((size_t)kv_dim * (size_t)dim, is_q4) +
+           q_tensor_bytes((size_t)dim * (size_t)dim, is_q4) +
+           q_tensor_bytes((size_t)hidden_dim * (size_t)dim, is_q4) +
+           q_tensor_bytes((size_t)dim * (size_t)hidden_dim, is_q4) +
+           q_tensor_bytes((size_t)hidden_dim * (size_t)dim, is_q4);
 }
 
 static size_t expected_model_bytes(const Q8Header *cfg) {
+    int is_q4 = (cfg->magic == Q4_MAGIC);
     int dim = cfg->dim;
     int hidden_dim = cfg->hidden_dim;
     int kv_dim = (dim * cfg->n_kv_heads) / cfg->n_heads;
     size_t total = sizeof(Q8Header);
-    total += q8_tensor_bytes((size_t)cfg->vocab_size * (size_t)dim);
-    total += (size_t)cfg->n_layers * layer_disk_bytes(dim, hidden_dim, kv_dim);
+    total += q_tensor_bytes((size_t)cfg->vocab_size * (size_t)dim, is_q4);
+    total += (size_t)cfg->n_layers * layer_disk_bytes(dim, hidden_dim, kv_dim, is_q4);
     total += (size_t)dim * sizeof(float);
     if (!cfg->shared_weights) {
-        total += q8_tensor_bytes((size_t)cfg->vocab_size * (size_t)dim);
+        total += q_tensor_bytes((size_t)cfg->vocab_size * (size_t)dim, is_q4);
     }
     return total;
 }
 
-static void bind_q8_from_blob(uint8_t **ptr, Q8Tensor *t, size_t n_elems) {
+static void bind_q_from_blob(uint8_t **ptr, Q8Tensor *t, size_t n_elems, int is_q4) {
     size_t n_blocks = n_elems / Q8_GROUP_SIZE;
     t->n_elems = n_elems;
+    t->is_q4 = is_q4 ? 1 : 0;
+    if (t->is_q4) {
+        t->q = NULL;
+        t->s = NULL;
+        t->q4 = (Q4Block *)(*ptr);
+        *ptr += n_blocks * sizeof(Q4Block);
+        return;
+    }
+    t->q4 = NULL;
     t->q = (int8_t *)(*ptr);
     *ptr += n_elems;
     t->s = (int32_t *)(*ptr);
     *ptr += n_blocks * sizeof(int32_t);
 }
 
-static float *bind_f32_from_blob(uint8_t **ptr, size_t n_elems) {
+static float *bind_f32_from_blob(uint8_t **ptr, size_t n_elems, int *aligned_ok) {
+    if (((uintptr_t)(*ptr) & 3u) != 0u) {
+        *aligned_ok = 0;
+    }
     float *p = (float *)(*ptr);
     *ptr += n_elems * sizeof(float);
     return p;
@@ -388,7 +441,7 @@ static void free_model(Model *m) {
         free(m->layers);
         free(m->blob);
     } else {
-        free_q8_tensor(&m->token_emb);
+        free_q_tensor(&m->token_emb);
         if (m->layers) {
             int n_alloc = (m->load_mode == LOAD_MODE_STREAMING) ? 1 : m->cfg.n_layers;
             for (int l = 0; l < n_alloc; l++) {
@@ -398,7 +451,7 @@ static void free_model(Model *m) {
         }
         free(m->rms_final);
         if (!m->cfg.shared_weights) {
-            free_q8_tensor(&m->wcls_own);
+            free_q_tensor(&m->wcls_own);
         }
         free(m->layer_offsets);
         if (m->stream_fp) {
@@ -442,7 +495,9 @@ static int load_model(const char *path, Model *m) {
         fclose(f);
         return 0;
     }
-    if (hdr.magic != Q8_MAGIC || hdr.version != Q8_VERSION ||
+    int is_q8 = (hdr.magic == Q8_MAGIC && hdr.version == Q8_VERSION);
+    int is_q4 = (hdr.magic == Q4_MAGIC && hdr.version == Q4_VERSION);
+    if ((!is_q8 && !is_q4) ||
         hdr.group_size != Q8_GROUP_SIZE || hdr.dim <= 0 ||
         hdr.hidden_dim <= 0 || hdr.n_layers <= 0 || hdr.n_heads <= 0 ||
         hdr.n_kv_heads <= 0 || hdr.vocab_size <= 0 || hdr.seq_len <= 0 ||
@@ -481,58 +536,64 @@ static int load_model(const char *path, Model *m) {
         LayerWeights *layers = (LayerWeights *)calloc((size_t)n_layers, sizeof(LayerWeights));
         if (layers != NULL && fseek(f, 0, SEEK_SET) == 0 &&
             read_exact(f, blob, total_bytes)) {
-            fclose(f);
+            int aligned_ok = 1;
             m->cfg = hdr;
+            m->is_q4 = is_q4;
             m->load_mode = LOAD_MODE_CONTIGUOUS;
             m->blob = blob;
             m->layers = layers;
             m->loaded_layer = -1;
 
             uint8_t *ptr = blob + sizeof(Q8Header);
-            bind_q8_from_blob(&ptr, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim);
+            bind_q_from_blob(&ptr, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim, is_q4);
             for (int l = 0; l < n_layers; l++) {
                 LayerWeights *lw = &m->layers[l];
-                lw->rms_att = bind_f32_from_blob(&ptr, (size_t)dim);
-                lw->rms_ffn = bind_f32_from_blob(&ptr, (size_t)dim);
-                bind_q8_from_blob(&ptr, &lw->wq, (size_t)dim * (size_t)dim);
-                bind_q8_from_blob(&ptr, &lw->wk, (size_t)kv_dim * (size_t)dim);
-                bind_q8_from_blob(&ptr, &lw->wv, (size_t)kv_dim * (size_t)dim);
-                bind_q8_from_blob(&ptr, &lw->wo, (size_t)dim * (size_t)dim);
-                bind_q8_from_blob(&ptr, &lw->w1, (size_t)hidden_dim * (size_t)dim);
-                bind_q8_from_blob(&ptr, &lw->w2, (size_t)dim * (size_t)hidden_dim);
-                bind_q8_from_blob(&ptr, &lw->w3, (size_t)hidden_dim * (size_t)dim);
+                lw->rms_att = bind_f32_from_blob(&ptr, (size_t)dim, &aligned_ok);
+                lw->rms_ffn = bind_f32_from_blob(&ptr, (size_t)dim, &aligned_ok);
+                bind_q_from_blob(&ptr, &lw->wq, (size_t)dim * (size_t)dim, is_q4);
+                bind_q_from_blob(&ptr, &lw->wk, (size_t)kv_dim * (size_t)dim, is_q4);
+                bind_q_from_blob(&ptr, &lw->wv, (size_t)kv_dim * (size_t)dim, is_q4);
+                bind_q_from_blob(&ptr, &lw->wo, (size_t)dim * (size_t)dim, is_q4);
+                bind_q_from_blob(&ptr, &lw->w1, (size_t)hidden_dim * (size_t)dim, is_q4);
+                bind_q_from_blob(&ptr, &lw->w2, (size_t)dim * (size_t)hidden_dim, is_q4);
+                bind_q_from_blob(&ptr, &lw->w3, (size_t)hidden_dim * (size_t)dim, is_q4);
             }
-            m->rms_final = bind_f32_from_blob(&ptr, (size_t)dim);
+            m->rms_final = bind_f32_from_blob(&ptr, (size_t)dim, &aligned_ok);
             if (hdr.shared_weights) {
                 m->wcls = &m->token_emb;
             } else {
-                bind_q8_from_blob(&ptr, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim);
+                bind_q_from_blob(&ptr, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim, is_q4);
                 m->wcls = &m->wcls_own;
             }
-            if (m->cfg.seq_len > MAX_SEQ_LEN) {
-                m->cfg.seq_len = MAX_SEQ_LEN;
+            if (aligned_ok) {
+                fclose(f);
+                if (m->cfg.seq_len > MAX_SEQ_LEN) {
+                    m->cfg.seq_len = MAX_SEQ_LEN;
+                }
+                return 1;
             }
-            return 1;
+            memset(m, 0, sizeof(*m));
         }
         free(layers);
     }
     free(blob);
 
     /*
-     * 2. Fallback: per-tensor RAM allocation (handles fragmented heaps).
+     * 2. Fallback: per-tensor RAM allocation (handles fragmented heaps or unaligned offsets).
      */
     if (fseek(f, (long)sizeof(Q8Header), SEEK_SET) == 0) {
         m->cfg = hdr;
+        m->is_q4 = is_q4;
         m->load_mode = LOAD_MODE_PER_TENSOR;
         m->loaded_layer = -1;
-        int ok = read_q8_tensor(f, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim);
+        int ok = read_q_tensor(f, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim, is_q4);
         if (ok) {
             m->layers = (LayerWeights *)calloc((size_t)n_layers, sizeof(LayerWeights));
             ok = (m->layers != NULL);
         }
         for (int l = 0; ok && l < n_layers; l++) {
             LayerWeights *lw = &m->layers[l];
-            ok = alloc_layer_weights(lw, dim, hidden_dim, kv_dim) &&
+            ok = alloc_layer_weights(lw, dim, hidden_dim, kv_dim, is_q4) &&
                  read_layer_weights_into(f, lw, dim, hidden_dim, kv_dim);
         }
         if (ok) {
@@ -544,7 +605,7 @@ static int load_model(const char *path, Model *m) {
             if (hdr.shared_weights) {
                 m->wcls = &m->token_emb;
             } else {
-                ok = read_q8_tensor(f, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim);
+                ok = read_q_tensor(f, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim, is_q4);
                 m->wcls = &m->wcls_own;
             }
         }
@@ -568,11 +629,12 @@ static int load_model(const char *path, Model *m) {
     }
 
     m->cfg = hdr;
+    m->is_q4 = is_q4;
     m->load_mode = LOAD_MODE_STREAMING;
     m->stream_fp = f;
     m->loaded_layer = -1;
 
-    if (!read_q8_tensor(f, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim)) {
+    if (!read_q_tensor(f, &m->token_emb, (size_t)hdr.vocab_size * (size_t)dim, is_q4)) {
         free_model(m);
         return 0;
     }
@@ -580,12 +642,12 @@ static int load_model(const char *path, Model *m) {
     m->layers = (LayerWeights *)calloc(1, sizeof(LayerWeights));
     m->layer_offsets = (long *)malloc((size_t)n_layers * sizeof(long));
     if (!m->layers || !m->layer_offsets ||
-        !alloc_layer_weights(&m->layers[0], dim, hidden_dim, kv_dim)) {
+        !alloc_layer_weights(&m->layers[0], dim, hidden_dim, kv_dim, is_q4)) {
         free_model(m);
         return 0;
     }
 
-    size_t lbytes = layer_disk_bytes(dim, hidden_dim, kv_dim);
+    size_t lbytes = layer_disk_bytes(dim, hidden_dim, kv_dim, is_q4);
     for (int l = 0; l < n_layers; l++) {
         long off = ftell(f);
         if (off < 0 || fseek(f, (long)lbytes, SEEK_CUR) != 0) {
@@ -604,7 +666,7 @@ static int load_model(const char *path, Model *m) {
     if (hdr.shared_weights) {
         m->wcls = &m->token_emb;
     } else {
-        if (!read_q8_tensor(f, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim)) {
+        if (!read_q_tensor(f, &m->wcls_own, (size_t)hdr.vocab_size * (size_t)dim, is_q4)) {
             free_model(m);
             return 0;
         }
@@ -625,6 +687,7 @@ static void free_run_state(RunState *s) {
     free(s->hb2);
     free(s->xq.q);
     free(s->xq.s);
+    free(s->xq.sum8);
     free(s->q);
     free(s->k);
     free(s->v);
@@ -657,6 +720,7 @@ static int alloc_run_state(RunState *s, const Q8Header *p) {
     s->hb2         = (float *)calloc((size_t)hidden_dim, sizeof(float));
     s->xq.q        = (int8_t *)calloc((size_t)max_vec, sizeof(int8_t));
     s->xq.s        = (int32_t *)calloc((size_t)(max_vec / Q8_GROUP_SIZE), sizeof(int32_t));
+    s->xq.sum8     = (int32_t *)calloc((size_t)(max_vec / Q8_GROUP_SIZE), sizeof(int32_t));
     s->q           = (float *)calloc((size_t)dim, sizeof(float));
     s->k           = (float *)calloc((size_t)kv_dim, sizeof(float));
     s->v           = (float *)calloc((size_t)kv_dim, sizeof(float));
@@ -670,7 +734,7 @@ static int alloc_run_state(RunState *s, const Q8Header *p) {
     s->rope_sin    = (float *)malloc(rope_elems * sizeof(float));
 
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 ||
-        !s->xq.q || !s->xq.s || !s->q || !s->k || !s->v ||
+        !s->xq.q || !s->xq.s || !s->xq.sum8 || !s->q || !s->k || !s->v ||
         !s->att || !s->logits || !s->key_cache || !s->key_scales ||
         !s->value_cache || !s->value_scales || !s->rope_cos || !s->rope_sin) {
         free_run_state(s);
@@ -694,6 +758,53 @@ static int alloc_run_state(RunState *s, const Q8Header *p) {
  * Pure-Integer Q8_0 MatMul & Quantization Kernels
  * ========================================================================= */
 
+static float fp16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h >> 15)) << 31;
+    uint32_t exp = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t mant = (uint32_t)(h & 0x3FFu);
+    uint32_t bits;
+
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            exp = 113u; /* 127 - 14 */
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x3FFu;
+            bits = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+
+    float res;
+    memcpy(&res, &bits, sizeof(res));
+    return res;
+}
+
+static inline int32_t fp16_to_q24(uint16_t h) {
+    uint32_t mag = (uint32_t)(h & 0x7FFFu);
+    if (mag == 0u) {
+        return 0;
+    }
+    uint32_t exp = mag >> 10;
+    uint32_t mant = mag & 0x3FFu;
+    int32_t q24;
+    if (exp == 0u) {
+        q24 = (int32_t)mant;
+    } else if (exp <= 21u) {
+        q24 = (int32_t)((1024u | mant) << (exp - 1u));
+    } else {
+        q24 = 0x7FFFFFFF;
+    }
+    return (h & 0x8000u) ? -q24 : q24;
+}
+
 static void dequantize_row_q8(float *out, const Q8Tensor *w, int row, int dim) {
     size_t row_off = (size_t)row * (size_t)dim;
     int n_blocks = dim / Q8_GROUP_SIZE;
@@ -711,6 +822,32 @@ static void dequantize_row_q8(float *out, const Q8Tensor *w, int row, int dim) {
     }
 }
 
+static void dequant_row_q4(float *out, const Q8Tensor *w, int row, int dim) {
+    int n_blocks = dim / Q4_GROUP_SIZE;
+    const Q4Block *wb = w->q4 + (size_t)row * (size_t)n_blocks;
+
+    for (int b = 0; b < n_blocks; b++) {
+        float scale = fp16_to_f32(wb[b].d);
+        const uint8_t *qs = wb[b].qs;
+        float *ob = out + b * Q4_GROUP_SIZE;
+        for (int j = 0; j < 16; j++) {
+            uint8_t packed = qs[j];
+            int q0 = (int)(packed & 0x0Fu) - 8;
+            int q1 = (int)(packed >> 4) - 8;
+            ob[2 * j]     = (float)q0 * scale;
+            ob[2 * j + 1] = (float)q1 * scale;
+        }
+    }
+}
+
+static inline void dequantize_row(float *out, const Q8Tensor *w, int row, int dim) {
+    if (w->is_q4) {
+        dequant_row_q4(out, w, row, dim);
+    } else {
+        dequantize_row_q8(out, w, row, dim);
+    }
+}
+
 static void quantize_vec_q8(const float *x, Q8Vec *out, int n) {
     int n_blocks = n / Q8_GROUP_SIZE;
     for (int b = 0; b < n_blocks; b++) {
@@ -725,6 +862,7 @@ static void quantize_vec_q8(const float *x, Q8Vec *out, int n) {
         }
         if (x_max == 0.0f) {
             out->s[b] = 0;
+            if (out->sum8) out->sum8[b] = 0;
             memset(qb, 0, Q8_GROUP_SIZE);
             continue;
         }
@@ -735,12 +873,17 @@ static void quantize_vec_q8(const float *x, Q8Vec *out, int n) {
         out->s[b] = s_q16;
 
         float inv = 127.0f / x_max;
+        int32_t sum_q = 0;
         for (int i = 0; i < Q8_GROUP_SIZE; i++) {
             float scaled = xb[i] * inv;
             int32_t qv = (scaled >= 0.0f) ? (int32_t)(scaled + 0.5f) : (int32_t)(scaled - 0.5f);
             if (qv > 127) qv = 127;
             if (qv < -127) qv = -127;
             qb[i] = (int8_t)qv;
+            sum_q += qv;
+        }
+        if (out->sum8) {
+            out->sum8[b] = sum_q * 8;
         }
     }
 }
@@ -921,6 +1064,163 @@ static void matmul_q8(float * __restrict out,
     }
 }
 
+/*
+ * Zero-spill ARMv5TE DSP Q4_0 signed nibble dot-product kernels.
+ * Computes sum((u_i - 8) * x_i) = sum(u_i * x_i) - 8 * sum(x_i), seeded with
+ * acc = -x_sum8 so zero inner-loop offset subtraction is required.
+ */
+static inline void dot32_2row_q4(const uint8_t *qs0, const uint8_t *qs1,
+                                 const int8_t **xb_p, int32_t x_sum8,
+                                 int32_t *out0, int32_t *out1) {
+#if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
+    const int8_t *xb = *xb_p;
+    int32_t acc0 = -x_sum8;
+    int32_t acc1 = -x_sum8;
+    int32_t cnt = 16; /* 16 packed bytes * 2 nibbles = 32 elements per row */
+    int32_t x0, x1, b0, b1;
+    __asm__ volatile (
+        "1:\n\t"
+        "ldrsb %[x0], [%[xb]], #1\n\t"
+        "ldrb  %[b0], [%[qs0]], #1\n\t"
+        "ldrb  %[b1], [%[qs1]], #1\n\t"
+        "and   %[x1], %[b0], #15\n\t"
+        "mov   %[b0], %[b0], lsr #4\n\t"
+        "smlabb %[acc0], %[x1], %[x0], %[acc0]\n\t"
+        "and   %[x1], %[b1], #15\n\t"
+        "mov   %[b1], %[b1], lsr #4\n\t"
+        "smlabb %[acc1], %[x1], %[x0], %[acc1]\n\t"
+        "ldrsb %[x1], [%[xb]], #1\n\t"
+        "subs  %[cnt], %[cnt], #1\n\t"
+        "smlabb %[acc0], %[b0], %[x1], %[acc0]\n\t"
+        "smlabb %[acc1], %[b1], %[x1], %[acc1]\n\t"
+        "bne 1b\n\t"
+        : [qs0] "+r" (qs0), [qs1] "+r" (qs1), [xb] "+r" (xb),
+          [acc0] "+r" (acc0), [acc1] "+r" (acc1), [cnt] "+r" (cnt),
+          [x0] "=&r" (x0), [x1] "=&r" (x1), [b0] "=&r" (b0), [b1] "=&r" (b1)
+        :
+        : "cc", "memory"
+    );
+    *xb_p = xb;
+    *out0 = acc0;
+    *out1 = acc1;
+#else
+    const int8_t *xb = *xb_p;
+    int32_t acc0 = -x_sum8;
+    int32_t acc1 = -x_sum8;
+    for (int j = 0; j < 16; j++) {
+        uint8_t p0 = qs0[j];
+        uint8_t p1 = qs1[j];
+        int32_t x0 = (int32_t)xb[2 * j];
+        int32_t x1 = (int32_t)xb[2 * j + 1];
+        acc0 += (int32_t)(p0 & 0x0Fu) * x0 + (int32_t)(p0 >> 4) * x1;
+        acc1 += (int32_t)(p1 & 0x0Fu) * x0 + (int32_t)(p1 >> 4) * x1;
+    }
+    *xb_p = xb + Q4_GROUP_SIZE;
+    *out0 = acc0;
+    *out1 = acc1;
+#endif
+}
+
+static inline int32_t dot32_1row_q4(const uint8_t *qs, const int8_t **xb_p,
+                                    int32_t x_sum8) {
+#if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
+    const int8_t *xb = *xb_p;
+    int32_t acc = -x_sum8;
+    int32_t cnt = 16;
+    int32_t x0, x1, b0;
+    __asm__ volatile (
+        "1:\n\t"
+        "ldrb  %[b0], [%[qs]], #1\n\t"
+        "ldrsb %[x0], [%[xb]], #1\n\t"
+        "and   %[x1], %[b0], #15\n\t"
+        "mov   %[b0], %[b0], lsr #4\n\t"
+        "smlabb %[acc], %[x1], %[x0], %[acc]\n\t"
+        "ldrsb %[x1], [%[xb]], #1\n\t"
+        "subs  %[cnt], %[cnt], #1\n\t"
+        "smlabb %[acc], %[b0], %[x1], %[acc]\n\t"
+        "bne 1b\n\t"
+        : [qs] "+r" (qs), [xb] "+r" (xb),
+          [acc] "+r" (acc), [cnt] "+r" (cnt),
+          [x0] "=&r" (x0), [x1] "=&r" (x1), [b0] "=&r" (b0)
+        :
+        : "cc", "memory"
+    );
+    *xb_p = xb;
+    return acc;
+#else
+    const int8_t *xb = *xb_p;
+    int32_t acc = -x_sum8;
+    for (int j = 0; j < 16; j++) {
+        uint8_t p = qs[j];
+        acc += (int32_t)(p & 0x0Fu) * (int32_t)xb[2 * j] +
+               (int32_t)(p >> 4) * (int32_t)xb[2 * j + 1];
+    }
+    *xb_p = xb + Q4_GROUP_SIZE;
+    return acc;
+#endif
+}
+
+__attribute__((noinline))
+static void matmul_q4(float * __restrict out,
+                      const Q8Vec * __restrict x,
+                      const Q8Tensor * __restrict w,
+                      int n, int d) {
+    const int n_blocks = n / Q4_GROUP_SIZE;
+    const int8_t * __restrict xq_base = x->q;
+    const int32_t * __restrict xs = x->s;
+    const int32_t * __restrict x_sum8 = x->sum8;
+    const float post_scale = 1.0f / (127.0f * 16777216.0f);
+    int r = 0;
+
+    for (; r + 1 < d; r += 2) {
+        const Q4Block *wb0 = w->q4 + (size_t)r * (size_t)n_blocks;
+        const Q4Block *wb1 = wb0 + (size_t)n_blocks;
+        const int8_t *xb = xq_base;
+        int64_t acc0_q24 = 0;
+        int64_t acc1_q24 = 0;
+
+        for (int b = 0; b < n_blocks; b++) {
+            int32_t idot0 = 0;
+            int32_t idot1 = 0;
+            dot32_2row_q4(wb0[b].qs, wb1[b].qs, &xb, x_sum8[b], &idot0, &idot1);
+
+            int64_t xsb = (int64_t)xs[b];
+            int64_t bs0 = ((int64_t)fp16_to_q24(wb0[b].d) * xsb) >> 16;
+            int64_t bs1 = ((int64_t)fp16_to_q24(wb1[b].d) * xsb) >> 16;
+            acc0_q24 += (int64_t)idot0 * bs0;
+            acc1_q24 += (int64_t)idot1 * bs1;
+        }
+
+        out[r]     = (float)acc0_q24 * post_scale;
+        out[r + 1] = (float)acc1_q24 * post_scale;
+    }
+
+    for (; r < d; r++) {
+        const Q4Block *wb = w->q4 + (size_t)r * (size_t)n_blocks;
+        const int8_t *xb = xq_base;
+        int64_t acc_q24 = 0;
+
+        for (int b = 0; b < n_blocks; b++) {
+            int32_t idot = dot32_1row_q4(wb[b].qs, &xb, x_sum8[b]);
+            int64_t bs = ((int64_t)fp16_to_q24(wb[b].d) * (int64_t)xs[b]) >> 16;
+            acc_q24 += (int64_t)idot * bs;
+        }
+
+        out[r] = (float)acc_q24 * post_scale;
+    }
+}
+
+static inline void matmul_quant(float * __restrict out,
+                                const Q8Vec * __restrict x,
+                                const Q8Tensor * __restrict w,
+                                int n, int d) {
+    if (w->is_q4) {
+        matmul_q4(out, x, w, n, d);
+    } else {
+        matmul_q8(out, x, w, n, d);
+    }
+}
+
 /* =========================================================================
  * Scalar Layer Ops (RMSNorm, Softmax, INT8 KV Cache, Forward Pass)
  * ========================================================================= */
@@ -988,8 +1288,8 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
     int kv_mul = p->n_heads / p->n_kv_heads;
     const float inv_sqrt_head = 1.0f / sqrtf((float)head_size);
 
-    /* Embed input token directly from Q8 embedding table. */
-    dequantize_row_q8(s->x, &m->token_emb, token, dim);
+    /* Embed input token directly from Q4 or Q8 embedding table. */
+    dequantize_row(s->x, &m->token_emb, token, dim);
 
     const float *rope_cos = s->rope_cos + (size_t)pos * (size_t)half_head;
     const float *rope_sin = s->rope_sin + (size_t)pos * (size_t)half_head;
@@ -1010,9 +1310,9 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         quantize_vec_q8(s->xb, &s->xq, dim);
 
         /* Q, K, V projections */
-        matmul_q8(s->q, &s->xq, &lw->wq, dim, dim);
-        matmul_q8(s->k, &s->xq, &lw->wk, dim, kv_dim);
-        matmul_q8(s->v, &s->xq, &lw->wv, dim, kv_dim);
+        matmul_quant(s->q, &s->xq, &lw->wq, dim, dim);
+        matmul_quant(s->k, &s->xq, &lw->wk, dim, kv_dim);
+        matmul_quant(s->v, &s->xq, &lw->wv, dim, kv_dim);
 
         /* RoPE rotation using precomputed cos/sin lookup table */
         for (int i = 0; i < dim; i += 2) {
@@ -1070,7 +1370,7 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
 
         /* Output projection & residual connection */
         quantize_vec_q8(s->xb, &s->xq, dim);
-        matmul_q8(s->xb2, &s->xq, &lw->wo, dim, dim);
+        matmul_quant(s->xb2, &s->xq, &lw->wo, dim, dim);
         for (int i = 0; i < dim; i++) {
             s->x[i] += s->xb2[i];
         }
@@ -1080,8 +1380,8 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         quantize_vec_q8(s->xb, &s->xq, dim);
 
         /* SwiGLU FFN: w2(silu(w1(x)) * w3(x)) */
-        matmul_q8(s->hb,  &s->xq, &lw->w1, dim, hidden_dim);
-        matmul_q8(s->hb2, &s->xq, &lw->w3, dim, hidden_dim);
+        matmul_quant(s->hb,  &s->xq, &lw->w1, dim, hidden_dim);
+        matmul_quant(s->hb2, &s->xq, &lw->w3, dim, hidden_dim);
         for (int i = 0; i < hidden_dim; i++) {
             float val = s->hb[i];
             val *= (1.0f / (1.0f + expf(-val)));
@@ -1089,7 +1389,7 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         }
 
         quantize_vec_q8(s->hb, &s->xq, hidden_dim);
-        matmul_q8(s->xb, &s->xq, &lw->w2, hidden_dim, dim);
+        matmul_quant(s->xb, &s->xq, &lw->w2, hidden_dim, dim);
         for (int i = 0; i < dim; i++) {
             s->x[i] += s->xb[i];
         }
@@ -1098,7 +1398,7 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
     /* Final RMSNorm & classifier logits */
     rmsnorm(s->x, s->x, m->rms_final, dim);
     quantize_vec_q8(s->x, &s->xq, dim);
-    matmul_q8(s->logits, &s->xq, m->wcls, dim, p->vocab_size);
+    matmul_quant(s->logits, &s->xq, m->wcls, dim, p->vocab_size);
     return s->logits;
 }
 
@@ -2019,13 +2319,13 @@ static int file_exists(const char *path) {
 
 static void get_lang_paths(LangPack lang, const char **model_path, const char **tok_path) {
     if (lang == LANG_EN) {
-        *model_path = EN_MODEL_PATH;
+        *model_path = file_exists(EN_MODEL_Q4_PATH) ? EN_MODEL_Q4_PATH : EN_MODEL_Q8_PATH;
         *tok_path = EN_TOKENIZER_PATH;
     } else if (lang == LANG_FR) {
-        *model_path = FR_MODEL_PATH;
+        *model_path = file_exists(FR_MODEL_Q4_PATH) ? FR_MODEL_Q4_PATH : FR_MODEL_Q8_PATH;
         *tok_path = FR_TOKENIZER_PATH;
     } else {
-        *model_path = LEGACY_MODEL_PATH;
+        *model_path = file_exists(LEGACY_MODEL_Q4_PATH) ? LEGACY_MODEL_Q4_PATH : LEGACY_MODEL_Q8_PATH;
         *tok_path = LEGACY_TOKENIZER_PATH;
     }
 }
@@ -2034,6 +2334,17 @@ static const char *lang_code(LangPack lang) {
     if (lang == LANG_EN) return "EN";
     if (lang == LANG_FR) return "FR";
     return "ROOT";
+}
+
+static void format_lang_badge(LangPack lang, const Model *m, char *buf, size_t cap) {
+    const char *tier = (m && m->is_q4) ? "37M" : "18.4M";
+    if (lang == LANG_EN) {
+        snprintf(buf, cap, "EN %s", tier);
+    } else if (lang == LANG_FR) {
+        snprintf(buf, cap, "FR %s", tier);
+    } else {
+        snprintf(buf, cap, "%s", tier);
+    }
 }
 
 static const char *lang_demo_prompt(LangPack lang) {
@@ -2058,18 +2369,19 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
     char l1[64], l2[64];
     snprintf(l1, sizeof(l1), "Loading [%s] model...", lang_code(lang));
     snprintf(l2, sizeof(l2), "Arch: %s %s", BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
-    ui_draw_splash(ui, "v1.3 RGB565", l1, l2, "Reading Q8_0 weights...");
+    ui_draw_splash(ui, "v2.0 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
 
     if (!load_model(mpath, m)) {
-        ui_draw_splash(ui, "ERROR", "Failed to load model_q8.bin.tns", mpath, "Press any key to exit");
+        ui_draw_splash(ui, "ERROR", "Failed to load model binary", mpath, "Press any key to exit");
         return 0;
     }
 
-    snprintf(l1, sizeof(l1), "dim=%ld L=%ld H=%ld V=%ld",
+    snprintf(l1, sizeof(l1), "dim=%ld L=%ld H=%ld V=%ld (%s)",
              (long)m->cfg.dim, (long)m->cfg.n_layers,
-             (long)m->cfg.n_heads, (long)m->cfg.vocab_size);
+             (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
+             m->is_q4 ? "Q4_0" : "Q8_0");
     snprintf(l2, sizeof(l2), "Mode: %s", load_mode_name(m->load_mode));
-    ui_draw_splash(ui, "v1.3 RGB565", l1, l2, "Loading BPE tokenizer...");
+    ui_draw_splash(ui, "v2.0 RGB565", l1, l2, "Loading BPE tokenizer...");
 
     if (!load_tokenizer(tpath, tok, m->cfg.vocab_size)) {
         ui_draw_splash(ui, "ERROR", "Failed to load tokenizer.bin.tns", tpath, "Press any key to exit");
@@ -2084,9 +2396,9 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
         return 0;
     }
 
-    ui_set_lang(ui, tok->is_chat_v12 ? (lang == LANG_FR ? "FR" : (lang == LANG_EN ? "EN" : "v1.2"))
-                                     : lang_code(lang),
-                lang == LANG_FR);
+    char badge[16];
+    format_lang_badge(lang, m, badge, sizeof(badge));
+    ui_set_lang(ui, badge, lang == LANG_FR);
     return 1;
 }
 
@@ -2126,8 +2438,9 @@ static void format_stem_prompt(LangPack lang, const Tokenizer *tok,
 static void add_welcome_msg(UIState *ui, const Model *m, const Tokenizer *tok, LangPack lang) {
     char msg[240];
     snprintf(msg, sizeof(msg),
-             "Loaded %s (dim=%ld L=%ld %s, %s). Keys: MENU=STEM, VAR=calc, TAB=EN/FR, Up/Dn=scroll.",
-             lang_code(lang), (long)m->cfg.dim, (long)m->cfg.n_layers,
+             "Loaded %s (%s, dim=%ld L=%ld %s, %s). Keys: MENU=STEM, VAR=calc, TAB=EN/FR, Up/Dn=scroll.",
+             lang_code(lang), m->is_q4 ? "Q4_0" : "Q8_0",
+             (long)m->cfg.dim, (long)m->cfg.n_layers,
              load_mode_name(m->load_mode), tok->is_chat_v12 ? "v1.2" : "legacy");
     ui_add_msg(ui, 1, msg);
 }

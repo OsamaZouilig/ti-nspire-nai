@@ -95,7 +95,7 @@ typedef struct {
     int      menu_sel;
     int      generating;
     int      is_fr;
-    char     lang_badge[8];
+    char     lang_badge[16];
     char     status_text[32];
     char     input[UI_INPUT_CAP];
     int      input_len;

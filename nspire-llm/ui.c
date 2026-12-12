@@ -282,7 +282,7 @@ void ui_draw_splash(UIState *ui, const char *title,
     draw_round_rect(ui->fb, 32, 60, 48, 16, 2,
                     COL_BADGE_BG, COL_BADGE_BG, 0, LCD_H);
     draw_text(ui->fb, 38, 65, "nAI", COL_HEADER_TEXT, 0, LCD_H);
-    draw_text(ui->fb, 88, 65, title ? title : "v1.3", COL_HEADER_TEXT, 0, LCD_H);
+    draw_text(ui->fb, 88, 65, title ? title : "v2.0", COL_HEADER_TEXT, 0, LCD_H);
     fill_rect(ui->fb, 32, 82, 256, 1, COL_HEADER_BORDER, 0, LCD_H);
 
     if (line1) draw_text(ui->fb, 32, 96, line1, COL_AI_TEXT, 0, LCD_H);
@@ -673,15 +673,15 @@ static void render_header(UIState *ui) {
     fill_rect(ui->fb, 0, 0, LCD_W, HEADER_H - 1, COL_HEADER_BG, 0, HEADER_H);
     fill_rect(ui->fb, 0, HEADER_H - 1, LCD_W, 1, COL_HEADER_BORDER, 0, HEADER_H);
 
-    draw_text(ui->fb, 6, 6, "nAI v1.3", COL_HEADER_TEXT, 0, HEADER_H);
+    draw_text(ui->fb, 6, 6, "nAI v2.0", COL_HEADER_TEXT, 0, HEADER_H);
 
     int badge_w = (int)strlen(ui->lang_badge) * FONT_CELL_W + 8;
-    draw_round_rect(ui->fb, 60, 3, badge_w, 13, 2,
+    draw_round_rect(ui->fb, 58, 3, badge_w, 13, 2,
                     COL_BADGE_BG, COL_BADGE_BG, 0, HEADER_H);
-    draw_text(ui->fb, 64, 6, ui->lang_badge, COL_HEADER_TEXT, 0, HEADER_H);
+    draw_text(ui->fb, 62, 6, ui->lang_badge, COL_HEADER_TEXT, 0, HEADER_H);
 
     if (ui->show_calc_drawer) {
-        int cx = 60 + badge_w + 4;
+        int cx = 58 + badge_w + 4;
         draw_round_rect(ui->fb, cx, 3, 25, 13, 2,
                         COL_PILL_BG, COL_PILL_BORDER, 0, HEADER_H);
         draw_text(ui->fb, cx + 4, 6, "VAR", COL_PILL_TEXT, 0, HEADER_H);
@@ -689,8 +689,9 @@ static void render_header(UIState *ui) {
 
     int st_len = (int)strlen(ui->status_text);
     if (st_len > 0) {
+        int min_sx = 58 + badge_w + (ui->show_calc_drawer ? 33 : 6);
         int sx = LCD_W - 6 - st_len * FONT_CELL_W;
-        if (sx < 116) sx = 116;
+        if (sx < min_sx) sx = min_sx;
         draw_text(ui->fb, sx, 6, ui->status_text,
                   ui->generating ? COL_PILL_TEXT : COL_AI_TEXT, 0, HEADER_H);
     }
