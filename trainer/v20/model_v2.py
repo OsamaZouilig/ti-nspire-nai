@@ -158,6 +158,18 @@ def apply_rope(
     return xq_rot.flatten(-2), xk_rot.flatten(-2)
 
 
+def fake_quant_q4_ste(w: torch.Tensor, group_size: int = Q4_GROUP_SIZE) -> torch.Tensor:
+    """Straight-Through Estimator matching export_v20.py Q4_0 block quantization bit-for-bit."""
+    with torch.no_grad():
+        w_f32 = w.detach().float().reshape(-1, group_size)
+        amax = w_f32.abs().amax(dim=-1, keepdim=True)
+        d = (amax / 7.0).to(torch.float16).float()
+        inv_d = torch.where(d > 0.0, 1.0 / d, torch.zeros_like(d))
+        q = torch.clamp(torch.round(w_f32 * inv_d), -8.0, 7.0)
+        w_q = (q * d).reshape(w.shape).to(w.dtype)
+    return w + (w_q - w).detach()
+
+
 class Attention(nn.Module):
     def __init__(self, cfg: LlamaV2Config) -> None:
         super().__init__()
@@ -171,20 +183,25 @@ class Attention(nn.Module):
         self.head_dim = cfg.dim // cfg.n_heads
         self.kv_dim = self.n_kv_heads * self.head_dim
         self.kv_mul = self.n_heads // self.n_kv_heads
+        self.q4_qat = False
 
         self.wq = nn.Linear(cfg.dim, cfg.dim, bias=False)
         self.wk = nn.Linear(cfg.dim, self.kv_dim, bias=False)
         self.wv = nn.Linear(cfg.dim, self.kv_dim, bias=False)
         self.wo = nn.Linear(cfg.dim, cfg.dim, bias=False)
 
+    def _linear(self, x: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
+        w = fake_quant_q4_ste(layer.weight) if self.q4_qat else layer.weight
+        return F.linear(x, w)
+
     def forward(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
 
-        q = self.wq(x).view(bsz, seq_len, self.n_heads, self.head_dim)
-        k = self.wk(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
-        v = self.wv(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+        q = self._linear(x, self.wq).view(bsz, seq_len, self.n_heads, self.head_dim)
+        k = self._linear(x, self.wk).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+        v = self._linear(x, self.wv).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
 
         q, k = apply_rope(q, k, cos, sin)
 
@@ -198,18 +215,24 @@ class Attention(nn.Module):
 
         out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
-        return self.wo(out)
+        return self._linear(out, self.wo)
 
 
 class FeedForward(nn.Module):
     def __init__(self, cfg: LlamaV2Config) -> None:
         super().__init__()
+        self.q4_qat = False
         self.w1 = nn.Linear(cfg.dim, cfg.hidden_dim, bias=False)
         self.w2 = nn.Linear(cfg.hidden_dim, cfg.dim, bias=False)
         self.w3 = nn.Linear(cfg.dim, cfg.hidden_dim, bias=False)
 
+    def _linear(self, x: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
+        w = fake_quant_q4_ste(layer.weight) if self.q4_qat else layer.weight
+        return F.linear(x, w)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+        h = F.silu(self._linear(x, self.w1)) * self._linear(x, self.w3)
+        return self._linear(h, self.w2)
 
 
 class TransformerBlock(nn.Module):
@@ -232,6 +255,7 @@ class LlamaModel(nn.Module):
     def __init__(self, cfg: LlamaV2Config) -> None:
         super().__init__()
         self.cfg = cfg
+        self.q4_qat = False
         self.token_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
         self.layers = nn.ModuleList(
             [TransformerBlock(cfg) for _ in range(cfg.n_layers)]
@@ -258,6 +282,12 @@ class LlamaModel(nn.Module):
         if isinstance(module, (nn.Linear, nn.Embedding)):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
+    def set_q4_qat(self, enabled: bool) -> None:
+        self.q4_qat = enabled
+        for layer in self.layers:
+            layer.attn.q4_qat = enabled
+            layer.ffn.q4_qat = enabled
+
     def forward(
         self, idx: torch.Tensor, targets: Optional[torch.Tensor] = None
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -267,7 +297,8 @@ class LlamaModel(nn.Module):
                 f"Sequence length {seq_len} exceeds max_seq_len {self.cfg.max_seq_len}"
             )
 
-        x = self.token_emb(idx)
+        w_emb = fake_quant_q4_ste(self.token_emb.weight) if self.q4_qat else self.token_emb.weight
+        x = F.embedding(idx, w_emb)
         cos = self.rope_cos[:seq_len]
         sin = self.rope_sin[:seq_len]
 
@@ -276,9 +307,10 @@ class LlamaModel(nn.Module):
 
         x = self.rms_final(x)
         if self.wcls is None:
-            logits = F.linear(x, self.token_emb.weight)
+            logits = F.linear(x, w_emb)
         else:
-            logits = self.wcls(x)
+            w_cls = fake_quant_q4_ste(self.wcls.weight) if self.q4_qat else self.wcls.weight
+            logits = F.linear(x, w_cls)
 
         loss = None
         if targets is not None:

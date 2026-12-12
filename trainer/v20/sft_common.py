@@ -169,10 +169,12 @@ def run_sft_training(
     out_ckpt: str,
     num_examples: int = 100_000,
     batch_size: int = 32,
-    peak_lr: float = 5.0e-5,
-    min_lr: float = 5.0e-6,
-    target_val_loss: float = 0.14,
+    peak_lr: float = 8.0e-5,
+    min_lr: float = 8.0e-6,
+    target_val_loss: float = 0.025,
     max_epochs: int = 1,
+    min_early_stop_steps: int = 800,
+    q4_qat: bool = True,
     seed: int = 777,
     smoke_test: bool = False,
 ) -> None:
@@ -210,6 +212,10 @@ def run_sft_training(
         print(f"[Smoke] {init_ckpt} not present; using fresh v2.0 ({model.count_parameters():,} params) on CUDA.", flush=True)
     else:
         raise FileNotFoundError(f"Base WSD checkpoint not found: {init_ckpt}")
+
+    model.set_q4_qat(q4_qat)
+    if q4_qat:
+        print("[QAT] Enabled exact Q4_0 (group=32, fp16 scale, [-8..7]) Straight-Through Estimator", flush=True)
 
     decay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.dim() >= 2 and "token_emb" not in n]
     nodecay_params = [p for n, p in model.named_parameters() if p.requires_grad and not (p.dim() >= 2 and "token_emb" not in n)]
@@ -289,9 +295,9 @@ def run_sft_training(
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 mark = " [best]"
             print(f"[EVAL] step {cur:4d} | val_loss {val_loss:.4f} | best {best_val:.4f}{mark}", flush=True)
-            if not smoke_test and val_loss <= target_val_loss and cur >= warmup_steps:
+            if not smoke_test and cur >= min_early_stop_steps and val_loss <= target_val_loss:
                 print(
-                    f"[EarlyStop] Reached val_loss={val_loss:.4f} <= {target_val_loss:.4f}; "
+                    f"[EarlyStop] Reached val_loss={val_loss:.4f} <= {target_val_loss:.4f} at step {cur}; "
                     f"halting to preserve Stage-1 STEM generalization.",
                     flush=True,
                 )

@@ -342,10 +342,10 @@ def gen_refusal_fr(rng: random.Random) -> Tuple[str, str]:
 
 
 POOL_FR: List[Tuple[int, Callable[[random.Random], Tuple[str, str]], bool]] = [
-    (25, gen_ohms_power_fr, True),
-    (25, gen_multistep_fr, True),
-    (20, gen_freq_math_fr, True),
-    (24, gen_noncalc_stem_fr, False),
+    (22, gen_ohms_power_fr, True),
+    (24, gen_multistep_fr, True),
+    (18, gen_freq_math_fr, True),
+    (30, gen_noncalc_stem_fr, False),
     (6, gen_refusal_fr, False),
 ]
 
@@ -358,9 +358,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out-ckpt", type=str, default=os.path.expanduser("~/nspire-llm/checkpoints_v2_fr/sft_v2_fr_final.pt"))
     p.add_argument("--num-examples", type=int, default=100_000)
     p.add_argument("--batch-size", type=int, default=32)
-    p.add_argument("--lr", type=float, default=5.0e-5)
-    p.add_argument("--target-val-loss", type=float, default=0.14)
+    p.add_argument("--lr", type=float, default=8.0e-5)
+    p.add_argument("--target-val-loss", type=float, default=0.025)
     p.add_argument("--max-epochs", type=int, default=1)
+    p.add_argument("--min-early-stop-steps", type=int, default=800)
+    p.add_argument("--no-qat", action="store_true", help="Disable Q4_0 STE QAT")
     p.add_argument("--seed", type=int, default=778)
     p.add_argument("--smoke-test", action="store_true")
     return p.parse_args()
@@ -381,6 +383,8 @@ def main() -> None:
         min_lr=args.lr * 0.1,
         target_val_loss=args.target_val_loss,
         max_epochs=args.max_epochs,
+        min_early_stop_steps=args.min_early_stop_steps,
+        q4_qat=not args.no_qat,
         seed=args.seed,
         smoke_test=args.smoke_test,
     )
