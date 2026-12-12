@@ -30,7 +30,7 @@ Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — 
 > **Précisions (`v2.1` Moteur, Modèle & Entraînement) :**
 > - **Architecture :** `35,93M` de paramètres (`35 926 528` ; `dim=512`, `hidden_dim=1408`, `12` couches, `8` têtes d'attention, `2` têtes KV en GQA 4:1, tokenizer Byte-Level BPE `V=4096`, `seq=256`, embeddings partagés) — près de 2x la capacité de la `v1.2` (`18,42M`) dans un peu moins de RAM.
 > - **Quantification et empreinte (`NSQ4` / `Q4_0`) :** `18` octets par bloc de `32` poids (échelle FP16 `uint16_t` + `16` octets de quartets compactés = `0,5625` o/poids). `model_q4.bin.tns` pèse **`19,31 Mio`** (`20 252 716` o) + `50–53 Ko` pour `tokenizer.bin.tns` (`54 236` o EN / `51 296` o FR), soit une empreinte RAM totale estimée sur CX II de **`~20,44 Mio`** (`< 22 Mio`). Précharge tout le modèle en un bloc RAM contigu (`[RAM preload]`) avec repli par tenseur ou streaming flash, tout en restant rétrocompatible avec la `v1.2` `NSQ8` (`model_q8.bin.tns`).
-> - **Moteur C et interface native `v2.1` (`nspire-llm/main.c`, `ui.c`, `ui.h`) :** `nspire_llm.tns` (`160 976` o) doté de noyaux produit scalaire `Q4_0` et `Q8_0` ARMv5TE `SMLABB` tuilés sur 2 lignes sans débordement de pile (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **réinitialisation du cache KV par question** (`kv_pos = 0` à chaque nouveau prompt pour garantir la fenêtre complète de `256` tokens par requête tout en conservant l'historique visuel des bulles), effacement rapide via la touche `DOC`, réinitialisation propre du KV au changement de langue `TAB`, interface `lcd_blit` `320x240` RGB565 à bulles arrondies, pilules `[ result > ]`, tiroir `VAR`, modèles `MENU` à curseur intelligent, calcul C direct `= <expr>`, garde-fou `<calc>` (`[loop stopped]`), télémétrie `tok/s` & `RAM 19.3M` en direct et badges d'en-tête automatiques `EN 37M` / `FR 37M` (`NSQ4`) ou `EN 18.4M` / `FR 18.4M` (`NSQ8`).
+> - **Moteur C et interface native `v2.1` (`nspire-llm/main.c`, `cas_bridge.c`, `ui.c`, `ui.h`) :** `nspire_llm.tns` (`242 604` o) doté de noyaux produit scalaire `Q4_0` et `Q8_0` ARMv5TE `SMLABB` tuilés sur 2 lignes sans débordement de pile (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **réinitialisation du cache KV par question** (`kv_pos = 0` à chaque nouveau prompt pour garantir la fenêtre complète de `256` tokens par requête tout en conservant l'historique visuel des bulles), **pont CAS symbolique `<cas>`** (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, arithmétique complexe + `math.evalStr` TI-OS sous contexte Lua), **traceur graphique `<plot>` 150×76 RGB565 intégré** avec écrêtage des asymptotes, effacement rapide via `DOC`, reset KV sur changement de langue `TAB`, pilules orange `<calc>` et cyan `<cas>` (`[ result > ]`), tiroir `VAR` (`C:` & `CAS:`), modèles `MENU` à curseur intelligent, raccourcis directs `= <expr>` / `= cas <expr>` / `= plot <expr>`, garde-fou anti-boucle (`[loop stopped]`), télémétrie `tok/s` & `RAM 19.3M` et badge d'en-tête net `0xFFFF` sur `0x1B7D` (`EN 37M` / `FR 37M` / `37M`).
 > - **Entraînement (`v2.0`) :** Pré-entraînement WSD STEM sur `3,50B` tokens (`53 400` étapes sur RunPod NVIDIA RTX PRO 6000 Blackwell ; EN `val_core=1,7880`, `val_avg=1,8317` ; FR `val_core=2,3407`, `val_avg=2,3386`) + SFT Stage 2 `Q4_0` STE-QAT (arrêt anticipé à l'étape `800` : EN `val_loss=0,0021`, FR `val_loss=0,0029`).
 > - Les mesures précédentes sur CX CAS (`20,59 MMAC/s`, `~0,93–1,66 tok/s`) ont été réalisées avec **l'overclocking Nover 3 actif (~220–240 MHz)** et non à 132 MHz d'origine.
 
@@ -66,11 +66,18 @@ La division par zero est impossible : si R = 0 ohm, la loi d'Ohm ideale donne un
 [FR 37M]> = 9 / (30 / 1000)
 Calcul direct (0 ms) : [ 300 > ]
   └─ Tiroir VAR : C: 9 / (30 / 1000) = 300
+
+[FR 37M]> = cas solve(x^2-5*x+6=0, x)
+[ x = 2 or x = 3 > ]  (pilule CAS cyan)
+  └─ Tiroir VAR : CAS: solve(x^2-5*x+6=0, x) = x = 2 or x = 3
+
+[FR 37M]> = plot sin(x)/x
+  └─ Affiche une courbe RGB565 150x76 directement dans la bulle (grille 4x4, axes, domaine [-10, 10])
 ```
 
 Contenu du dépôt
 
-`nspire-llm/` — Le moteur d'inférence pur C `Q4_0` (`NSQ4`) + `Q8_0` (`NSQ8`) (`main.c`), l'interface graphique native `320x240` RGB565 à bulles arrondies (`ui.c`, `ui.h`) et `Makefile` supportant `CX2=1` et `CX2=0`
+`nspire-llm/` — Le moteur d'inférence pur C `Q4_0` (`NSQ4`) + `Q8_0` (`NSQ8`) (`main.c`), le pont CAS symbolique `<cas>` & évaluateur réel/complexe (`cas_bridge.c`, `cas_bridge.h`), l'interface graphique native `320x240` RGB565 avec traceur `<plot>` (`ui.c`, `ui.h`) et `Makefile` supportant `CX2=1` et `CX2=0`
 
 `nspire-bench/` — Un petit benchmark en C utilisé pour mesurer la limite RAM contiguë (`malloc` + checksum) et la vitesse brute `INT8` `SMLABB` de la calculatrice (`nspire-bench/bench.c`)
 
@@ -80,7 +87,7 @@ Contenu du dépôt
 
 Installation et utilisation (archive précompilée — `v2.1`)
 
-- **Anglais `v2.1` (`nspire-llm-v2.1-en.zip`, `18,01 Mio`)** et **Français `v2.1` (`nspire-llm-v2.1-fr.zip`, `18,00 Mio`)** contiennent chacun l'exécutable mis à jour `nspire_llm.tns` (`160 976` o), `bench.tns`, et les poids `v2.0` `model_q4.bin.tns` (`19,31 Mio`) + `tokenizer.bin.tns`.
+- **Anglais `v2.1` (`nspire-llm-v2.1-en.zip`, `18,05 Mio`)** et **Français `v2.1` (`nspire-llm-v2.1-fr.zip`, `18,03 Mio`)** contiennent chacun l'exécutable mis à jour `nspire_llm.tns` (`242 604` o), `bench.tns`, et les poids `v2.0` `model_q4.bin.tns` (`19,31 Mio`) + `tokenizer.bin.tns`.
 - `nspire_llm.tns` charge automatiquement `model_q4.bin.tns` (`v2.0` `37M`) en priorité tout en restant rétrocompatible avec `model_q8.bin.tns` (`v1.2` `18,4M`).
 
 1. Assure-toi que Ndless est installé et actif sur ta TI-Nspire CX / CX II CAS.
@@ -115,11 +122,15 @@ Option B — Anglais + Français côte à côte (pour basculer avec `TAB` / `/la
 
 Commandes et contrôles UI `v2.1` dans l'application
 
-`= <expr>` ou `/calc <expr>` — Évaluation mathématique C directe instantanée en `0 ms` (contourne l'inférence LLM et affiche une pilule de résultat inspectable)
+`= <expr>` ou `/calc <expr>` — Évaluation scientifique directe instantanée en `0 ms` (`+ - * / ^`, trigo, `sqrt`, `ln`, `pi`, `e`)
+
+`= cas <expr>` ou `cas <expr>` — Évaluation CAS symbolique instantanée (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complexes) avec pilule cyan et entrée `CAS:`
+
+`= plot <expr[, xmin, xmax]>` ou `plot <expr>` — Tracer une courbe RGB565 150×76 directement dans une bulle (`[-10, 10]` par défaut, asymptotes écrêtées)
 
 `MENU` — Ouvrir le menu d'insertion rapide STEM (`R = ? si U = , I = `, `f = ? si T =  ms`, `P = ? si U = , I = `, suffixes d'unités, `/demo`, changement de langue, effacer) avec placement intelligent du curseur au premier paramètre
 
-`VAR` — Afficher ou masquer le tiroir de détail `<calc>` (`C: expr = result`) dans les bulles de l'IA
+`VAR` — Afficher ou masquer le tiroir de détail (`C: expr = result` / `CAS: expr = result`) dans les bulles de l'IA
 
 `TAB` (ou `/lang en`, `/lang fr`) — Basculer entre l'anglais et le français à la volée (lorsque les packs `en/` et `fr/` sont installés) et réinitialiser proprement le cache KV
 
@@ -177,7 +188,7 @@ Prochaines étapes
 
 [x] Publier la **`v2.0` unifiée** (quantification 4 bits `Q4_0` + noyau `SMLABB` `matmul_q4` sans débordement + modèles EN & FR `35,93M` `Q4_0` STE-QAT à `25/26` EN et `22/23` FR OOD + interface RGB565)
 
-[x] Publier la mise à jour moteur **`v2.1`** (réinitialisation du cache KV sur `256` tokens par question en conservant l'historique visuel des bulles et les tiroirs `VAR` + effacement rapide `DOC` + reset KV sur `TAB`)
+[x] Publier la mise à jour moteur **`v2.1`** (réinitialisation du cache KV sur `256` tokens par question en conservant l'historique visuel + pont CAS symbolique `<cas>` + traceur `<plot>` 150×76 intégré + effacement rapide `DOC` + badge d'en-tête corrigé)
 
 [ ] Mesurer la vitesse réelle `tok/s` de la `v2.1` `35,93M` `Q4_0` directement sur la TI-Nspire CX II-T CAS physique
 

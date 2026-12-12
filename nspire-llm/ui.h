@@ -22,25 +22,32 @@
 #define LAYOUT_STAGGERED 1  /* 1=staggered (78%/90%), 0=full-width */
 
 /* Active Theme: Dark Slate (RGB565) */
-#define COL_BG            0x0882
-#define COL_HEADER_BG     0x10C4
-#define COL_HEADER_BORDER 0x31A7
-#define COL_HEADER_TEXT   0xF7BF
-#define COL_BADGE_BG      0x1B7D
-#define COL_USER_BG       0x19CB
-#define COL_USER_BORDER   0x3C5F
-#define COL_USER_TEXT     0xF7BF
-#define COL_AI_BG         0x10C4
-#define COL_AI_BORDER     0x31A7
-#define COL_AI_TEXT       0xE77E
-#define COL_PILL_BG       0x3940
-#define COL_PILL_BORDER   0xD4C4
-#define COL_PILL_TEXT     0xFEEF
-#define COL_DRAWER_BG     0x0862
-#define COL_DRAWER_BORDER 0x49C2
-#define COL_DRAWER_TEXT   0xE588
-#define COL_INPUT_BG      0x10C4
-#define COL_CURSOR        0x5D3F
+#define COL_BG              0x0882
+#define COL_HEADER_BG       0x10C4
+#define COL_HEADER_BORDER   0x31A7
+#define COL_HEADER_TEXT     0xF7BF
+#define COL_BADGE_BG        0x1B7D
+#define COL_BADGE_TEXT      0xFFFF
+#define COL_USER_BG         0x19CB
+#define COL_USER_BORDER     0x3C5F
+#define COL_USER_TEXT       0xF7BF
+#define COL_AI_BG           0x10C4
+#define COL_AI_BORDER       0x31A7
+#define COL_AI_TEXT         0xE77E
+#define COL_PILL_BG         0x3940
+#define COL_PILL_BORDER     0xD4C4
+#define COL_PILL_TEXT       0xFEEF
+#define COL_CAS_PILL_BG     0x0266
+#define COL_CAS_PILL_BORDER 0x07D9
+#define COL_CAS_PILL_TEXT   0xBFFF
+#define COL_PLOT_GRID       0x18E4
+#define COL_PLOT_AXIS       0x4A69
+#define COL_PLOT_CURVE      0x277D
+#define COL_DRAWER_BG       0x0862
+#define COL_DRAWER_BORDER   0x49C2
+#define COL_DRAWER_TEXT     0xE588
+#define COL_INPUT_BG        0x10C4
+#define COL_CURSOR          0x5D3F
 
 /* =========================================================================
  * Chat State & Inline <calc> Pill Markers
@@ -49,9 +56,11 @@
 #define UI_MAX_MSGS           16
 #define UI_MSG_MAX_TEXT       512
 #define UI_MAX_CALCS_PER_MSG  4
-#define UI_CALC_EXPR_CAP      72
-#define UI_CALC_RES_CAP       32
+#define UI_CALC_EXPR_CAP      96
+#define UI_CALC_RES_CAP       96
 #define UI_INPUT_CAP          192
+#define UI_PLOT_W             150
+#define UI_PLOT_H             76
 
 /*
  * Control bytes 0x01..0x04 embedded in UIMsg.text mark inline "[ result > ]"
@@ -60,13 +69,25 @@
 #define UI_CALC_MARKER_BASE    0x01
 #define UI_CALC_PENDING_MARKER 0x05
 
-/* Complete framebuffer, scrollable chat history, modal menu, and input state. */
+/* Single <calc> or <cas> result pill and drawer record attached to a UIMsg. */
 typedef struct {
     char expr[UI_CALC_EXPR_CAP];
     char result[UI_CALC_RES_CAP];
+    int  is_cas; /* 0 = C numerical calc pill, 1 = cyan CAS symbolic pill */
 } UICalcEntry;
 
-/* Complete framebuffer, scrollable chat history, modal menu, and input state. */
+/* Sampled 150x76 curve payload rendered inside an AI bubble for <plot>expr</plot>. */
+typedef struct {
+    int    active;
+    char   expr[72];
+    double xmin;
+    double xmax;
+    double ymin;
+    double ymax;
+    int8_t py[UI_PLOT_W]; /* -1 when invalid/asymptote, else [0..UI_PLOT_H-1] */
+} UIPlotEntry;
+
+/* Single user or assistant chat bubble with inline calc/CAS pills and optional plot. */
 typedef struct {
     int         is_ai;
     char        text[UI_MSG_MAX_TEXT];
@@ -74,6 +95,7 @@ typedef struct {
     UICalcEntry calcs[UI_MAX_CALCS_PER_MSG];
     int         n_calcs;
     int         calc_pending;
+    UIPlotEntry plot;
 } UIMsg;
 
 /* High-level user actions returned by ui_poll_input() and menu selection. */
@@ -133,6 +155,10 @@ void ui_msg_append_text(UIState *ui, int idx, const char *piece);
 void ui_msg_set_calc_pending(UIState *ui, int idx, int pending);
 /* Bind a resolved C calculation pill `[ result > ]` + drawer entry to message `idx`. */
 void ui_msg_add_calc(UIState *ui, int idx, const char *expr, const char *result);
+/* Bind a resolved TI-Nspire CAS pill (cyan) + `CAS:` drawer entry to message `idx`. */
+void ui_msg_add_cas(UIState *ui, int idx, const char *expr, const char *result);
+/* Sample and attach an inline `<plot>` graph (`"expr"` or `"expr, xmin, xmax"`). Returns 1 on success. */
+int  ui_msg_set_plot(UIState *ui, int idx, const char *spec);
 
 /* Insert `text` at current input cursor; place cursor at `cursor_offset` (or end if < 0). */
 void     ui_insert_text(UIState *ui, const char *text, int cursor_offset);

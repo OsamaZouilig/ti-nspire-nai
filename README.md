@@ -30,7 +30,7 @@ All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.1` target
 > **Notes (`v2.1` Runtime, Model & Training Specs):**
 > - **Architecture:** `35.93M` parameters (`35,926,528`; `dim=512`, `hidden_dim=1408`, `12` layers, `8` attention heads, `2` KV heads with 4:1 GQA, `V=4096` Byte-Level BPE tokenizer, `seq=256`, tied embeddings) — nearly 2x the parameters of `v1.2` (`18.42M`) in slightly less RAM.
 > - **Quantization & Footprint (`NSQ4` / `Q4_0`):** `18` B per `32`-weight block (`uint16_t` FP16 scale + `16` packed nibble bytes = `0.5625` B/weight). `model_q4.bin.tns` is **`19.31 MiB`** (`20,252,716` B) + `50–53 KB` `tokenizer.bin.tns` (`54,236` B EN / `51,296` B FR), for a total estimated CX II RAM footprint of **`~20.44 MiB`** (`< 22 MiB` heap ceiling). Preloads into a single contiguous RAM block (`[RAM preload]`) with per-tensor RAM and flash-streaming fallbacks, and stays backwards-compatible with `v1.2` `NSQ8` (`model_q8.bin.tns`).
-> - **`v2.1` C Engine & Native UI (`nspire-llm/main.c`, `ui.c`, `ui.h`):** `160,976` B `nspire_llm.tns` featuring zero-spill pipelined ARMv5TE `SMLABB` 2-row tiled `Q4_0` and `Q8_0` dot-product kernels (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **per-turn KV cache reset** (`kv_pos = 0` at every new prompt so each question gets the full `256`-token context window while keeping visual chat scrollback intact), `DOC` key quick-clear, clean KV reset on `TAB` language switch, native `320x240` RGB565 `lcd_blit` rounded-bubble chat UI, inline `[ result > ]` pills, `VAR` derivation drawer, `MENU` smart-cursor templates, `= <expr>` instant C math, nested-`<calc>` loop guard (`[loop stopped]`), live `tok/s` & `RAM 19.3M` status telemetry, and automatic `EN 37M` / `FR 37M` (`NSQ4`) or `EN 18.4M` / `FR 18.4M` (`NSQ8`) header badges.
+> - **`v2.1` C Engine & Native UI (`nspire-llm/main.c`, `cas_bridge.c`, `ui.c`, `ui.h`):** `242,604` B `nspire_llm.tns` featuring zero-spill pipelined ARMv5TE `SMLABB` 2-row tiled `Q4_0` and `Q8_0` dot-product kernels (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **per-turn KV cache reset** (`kv_pos = 0` at every new prompt so each question gets the full `256`-token context window while keeping visual chat scrollback intact), **`<cas>` Symbolic CAS Bridge** (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex arithmetic, plus TI-OS `math.evalStr` when hosted in Lua), **Inline `<plot>` 150×76 RGB565 curve renderer** with asymptote clamping, `DOC` key quick-clear, clean KV reset on `TAB` language switch, rounded-bubble chat UI, orange `<calc>` / cyan `<cas>` `[ result > ]` pills, `VAR` derivation drawer (`C:` & `CAS:`), `MENU` smart-cursor templates, instant `= <expr>` / `= cas <expr>` / `= plot <expr>` modes, nested-tag loop guard (`[loop stopped]`), live `tok/s` & `RAM 19.3M` status telemetry, and crisp `0xFFFF`-on-`0x1B7D` dynamic `EN 37M` / `FR 37M` (`NSQ4`) or `EN 18.4M` / `FR 18.4M` (`NSQ8`) header badges.
 > - **Training (`v2.0`):** `3.50B`-token WSD STEM pretraining (`53,400` steps on RunPod NVIDIA RTX PRO 6000 Blackwell; EN `val_core=1.7880`, `val_avg=1.8317`; FR `val_core=2.3407`, `val_avg=2.3386`) + Stage 2 `Q4_0` STE-QAT SFT (early stop at step `800`: EN `val_loss=0.0021`, FR `val_loss=0.0029`).
 > - Earlier CX CAS numbers (`20.59 MMAC/s`, `~0.93–1.66 tok/s`) were measured with **Nover 3 overclocking active (~220–240 MHz)** rather than stock 132 MHz.
 
@@ -66,11 +66,18 @@ Division by zero is undefined: if R = 0 ohm, ideal Ohm's law gives an infinite s
 [EN 37M]> = 9 / (30 / 1000)
 Direct calculation (0 ms): [ 300 > ]
   └─ VAR drawer: C: 9 / (30 / 1000) = 300
+
+[EN 37M]> = cas solve(x^2-5*x+6=0, x)
+[ x = 2 or x = 3 > ]  (cyan CAS pill)
+  └─ VAR drawer: CAS: solve(x^2-5*x+6=0, x) = x = 2 or x = 3
+
+[EN 37M]> = plot sin(x)/x
+  └─ Renders inline 150x76 RGB565 curve with 4x4 grid, axes & domain caption [-10, 10]
 ```
 
 What's in This Repo
 
-`nspire-llm/` — Pure-C `Q4_0` (`NSQ4`) + `Q8_0` (`NSQ8`) inference engine (`main.c`), native `320x240` RGB565 rounded-bubble chat UI (`ui.c`, `ui.h`), and `Makefile` supporting `CX2=1` and `CX2=0`
+`nspire-llm/` — Pure-C `Q4_0` (`NSQ4`) + `Q8_0` (`NSQ8`) inference engine (`main.c`), hybrid symbolic `<cas>` + scientific real/complex evaluator (`cas_bridge.c`, `cas_bridge.h`), native `320x240` RGB565 rounded-bubble & `<plot>` graphing UI (`ui.c`, `ui.h`), and `Makefile` supporting `CX2=1` and `CX2=0`
 
 `nspire-bench/` — Small C benchmark measuring the calculator's contiguous `malloc()` RAM limit (+ checksum) and raw `INT8` `SMLABB` MatMul throughput (`nspire-bench/bench.c`)
 
@@ -80,7 +87,7 @@ What's in This Repo
 
 How to Install & Run (Prebuilt Zip — `v2.1`)
 
-- **English `v2.1` (`nspire-llm-v2.1-en.zip`, `18.01 MiB`)** and **French `v2.1` (`nspire-llm-v2.1-fr.zip`, `18.00 MiB`)** each bundle the updated `v2.1` `nspire_llm.tns` (`160,976` B), `bench.tns`, and the trained `v2.0` `model_q4.bin.tns` (`19.31 MiB`) + `tokenizer.bin.tns`.
+- **English `v2.1` (`nspire-llm-v2.1-en.zip`, `18.05 MiB`)** and **French `v2.1` (`nspire-llm-v2.1-fr.zip`, `18.03 MiB`)** each bundle the updated `v2.1` `nspire_llm.tns` (`242,604` B), `bench.tns`, and the trained `v2.0` `model_q4.bin.tns` (`19.31 MiB`) + `tokenizer.bin.tns`.
 - `nspire_llm.tns` automatically prefers `model_q4.bin.tns` (`v2.0` `37M`) and remains backwards-compatible with `v1.2` `model_q8.bin.tns` (`18.4M`).
 
 1. Make sure Ndless is installed and active on your TI-Nspire CX / CX II CAS.
@@ -115,11 +122,15 @@ Option B — Both English & French side-by-side (for `TAB` / `/lang` switching):
 
 Commands & `v2.1` UI Controls Inside the App
 
-`= <expr>` or `/calc <expr>` — Instant `0 ms` direct C math evaluation (bypasses LLM inference and displays an inspectable result pill)
+`= <expr>` or `/calc <expr>` — Instant `0 ms` direct C scientific math evaluation (`+ - * / ^`, trig, `sqrt`, `ln`, `pi`, `e`)
+
+`= cas <expr>` or `cas <expr>` — Instant symbolic CAS evaluation (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex numbers) displaying a cyan pill + `CAS:` drawer entry
+
+`= plot <expr[, xmin, xmax]>` or `plot <expr>` — Render a 150×76 RGB565 curve directly inside a chat bubble (default `[-10, 10]`, asymptote-clamped)
 
 `MENU` — Open the STEM quick-insert menu (`R = ? if V = , I = `, `f = ? if T =  ms`, `P = ? if V = , I = `, unit suffixes, `/demo`, language toggle, clear chat) with smart cursor placement at the first blank parameter
 
-`VAR` — Toggle the inset `<calc>` derivation drawer (`C: expr = result`) inside AI bubbles
+`VAR` — Toggle the inset derivation drawer (`C: expr = result` / `CAS: expr = result`) inside AI bubbles
 
 `TAB` (or `/lang en`, `/lang fr`) — Switch between English and French on the fly (when both `en/` and `fr/` packs are installed) and reset KV cache state cleanly
 
@@ -177,7 +188,7 @@ What's Next
 
 [x] Ship unified **`v2.0`** (`Q4_0` 4-bit quantization + zero-spill `SMLABB` `matmul_q4` + `35.93M` `Q4_0` STE-QAT EN & FR models reaching `25/26` EN / `22/23` FR OOD + native RGB565 UI)
 
-[x] Ship **`v2.1`** runtime update (per-question `256`-token KV cache reset while preserving visual chat scrollback & `VAR` drawers + `DOC` quick-clear + clean KV reset on `TAB`)
+[x] Ship **`v2.1`** runtime update (per-question `256`-token KV cache reset while preserving visual chat scrollback + native `<cas>` symbolic bridge + inline `<plot>` 150×76 graphing + `DOC` quick-clear + crisp header badge)
 
 [ ] Benchmark live on-device `v2.1` `35.93M` `Q4_0` `tok/s` on physical TI-Nspire CX II-T CAS hardware
 

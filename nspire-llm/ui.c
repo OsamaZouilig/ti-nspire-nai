@@ -11,8 +11,10 @@
  */
 
 #include "ui.h"
+#include "cas_bridge.h"
 
 #include <libndls.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -281,8 +283,8 @@ void ui_draw_splash(UIState *ui, const char *title,
     draw_round_rect(ui->fb, 20, 48, 280, 144, BUBBLE_RADIUS,
                     COL_HEADER_BG, COL_HEADER_BORDER, 0, LCD_H);
     draw_round_rect(ui->fb, 32, 60, 48, 16, 2,
-                    COL_BADGE_BG, COL_BADGE_BG, 0, LCD_H);
-    draw_text(ui->fb, 38, 65, "nAI", COL_HEADER_TEXT, 0, LCD_H);
+                    COL_BADGE_BG, COL_USER_BORDER, 0, LCD_H);
+    draw_text(ui->fb, 47, 65, "nAI", COL_BADGE_TEXT, 0, LCD_H);
     draw_text(ui->fb, 88, 65, title ? title : "v2.1", COL_HEADER_TEXT, 0, LCD_H);
     fill_rect(ui->fb, 32, 82, 256, 1, COL_HEADER_BORDER, 0, LCD_H);
 
@@ -369,7 +371,8 @@ void ui_msg_set_calc_pending(UIState *ui, int idx, int pending) {
     }
 }
 
-void ui_msg_add_calc(UIState *ui, int idx, const char *expr, const char *result) {
+static void ui_msg_add_entry_internal(UIState *ui, int idx, const char *expr,
+                                      const char *result, int is_cas) {
     if (idx < 0 || idx >= ui->msg_count) {
         return;
     }
@@ -388,6 +391,7 @@ void ui_msg_add_calc(UIState *ui, int idx, const char *expr, const char *result)
         m->calcs[slot].expr[--elen] = '\0';
     }
     snprintf(m->calcs[slot].result, UI_CALC_RES_CAP, "%s", result ? result : "ERR");
+    m->calcs[slot].is_cas = is_cas ? 1 : 0;
 
     char marker = (char)(UI_CALC_MARKER_BASE + slot);
     m->n_calcs++;
@@ -407,17 +411,278 @@ void ui_msg_add_calc(UIState *ui, int idx, const char *expr, const char *result)
     }
 }
 
+void ui_msg_add_calc(UIState *ui, int idx, const char *expr, const char *result) {
+    ui_msg_add_entry_internal(ui, idx, expr, result, 0);
+}
+
+void ui_msg_add_cas(UIState *ui, int idx, const char *expr, const char *result) {
+    ui_msg_add_entry_internal(ui, idx, expr, result, 1);
+}
+
+/* =========================================================================
+ * Inline <plot> Sampler & 150x76 RGB565 Curve Renderer
+ * ========================================================================= */
+
+static void plot_trim(char *s) {
+    while (*s == ' ') {
+        memmove(s, s + 1, strlen(s));
+    }
+    size_t n = strlen(s);
+    while (n > 0 && s[n - 1] == ' ') {
+        s[--n] = '\0';
+    }
+}
+
+int ui_msg_set_plot(UIState *ui, int idx, const char *spec) {
+    if (!ui || idx < 0 || idx >= ui->msg_count || !spec) {
+        return 0;
+    }
+    UIMsg *m = &ui->msgs[idx];
+    memset(&m->plot, 0, sizeof(m->plot));
+
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s", spec);
+    plot_trim(buf);
+
+    /* Split optional ", xmin, xmax" respecting nested parentheses. */
+    char *parts[3] = { buf, NULL, NULL };
+    int np = 1;
+    int depth = 0;
+    for (char *p = buf; *p != '\0'; p++) {
+        if (*p == '(') depth++;
+        else if (*p == ')' && depth > 0) depth--;
+        else if (*p == ',' && depth == 0 && np < 3) {
+            *p = '\0';
+            parts[np++] = p + 1;
+        }
+    }
+    plot_trim(parts[0]);
+    if (parts[0][0] == '\0') {
+        return 0;
+    }
+
+    double xmin = -10.0, xmax = 10.0;
+    if (np >= 2) {
+        int e1 = 0;
+        plot_trim(parts[1]);
+        double v1 = nspire_eval_expr(parts[1], 0.0, 0, &e1);
+        if (e1 == 0) xmin = v1;
+    }
+    if (np >= 3) {
+        int e2 = 0;
+        plot_trim(parts[2]);
+        double v2 = nspire_eval_expr(parts[2], 0.0, 0, &e2);
+        if (e2 == 0) xmax = v2;
+    }
+    if (xmax <= xmin) {
+        xmin = -10.0;
+        xmax = 10.0;
+    }
+
+    double ys[UI_PLOT_W];
+    uint8_t valid[UI_PLOT_W];
+    double sorted[UI_PLOT_W];
+    int n_valid = 0;
+
+    for (int i = 0; i < UI_PLOT_W; i++) {
+        double xv = xmin + (xmax - xmin) * ((double)i / (double)(UI_PLOT_W - 1));
+        int err = 0;
+        double yv = nspire_eval_expr(parts[0], xv, 1, &err);
+        if (err == 0 && isfinite(yv) && fabs(yv) < 1e6) {
+            ys[i] = yv;
+            valid[i] = 1;
+            sorted[n_valid++] = yv;
+        } else {
+            ys[i] = 0.0;
+            valid[i] = 0;
+        }
+    }
+    if (n_valid < 2) {
+        return 0;
+    }
+
+    /* Sort sample Y values to clamp asymptote spikes cleanly via 5th..95th pct span. */
+    for (int i = 0; i < n_valid; i++) {
+        for (int j = i + 1; j < n_valid; j++) {
+            if (sorted[j] < sorted[i]) {
+                double t = sorted[i];
+                sorted[i] = sorted[j];
+                sorted[j] = t;
+            }
+        }
+    }
+
+    double ymin = sorted[0];
+    double ymax = sorted[n_valid - 1];
+    if (n_valid >= 20) {
+        int p5 = n_valid / 20;
+        int p95 = n_valid - 1 - p5;
+        double robust_span = sorted[p95] - sorted[p5];
+        if (robust_span > 1e-9 && (ymax - ymin) > 6.0 * robust_span) {
+            ymin = sorted[p5] - 0.15 * robust_span;
+            ymax = sorted[p95] + 0.15 * robust_span;
+        }
+    }
+    if (fabs(ymax - ymin) < 1e-6) {
+        ymin -= 1.0;
+        ymax += 1.0;
+    } else {
+        double pad = 0.08 * (ymax - ymin);
+        ymin -= pad;
+        ymax += pad;
+    }
+
+    snprintf(m->plot.expr, sizeof(m->plot.expr), "%s", parts[0]);
+    m->plot.xmin = xmin;
+    m->plot.xmax = xmax;
+    m->plot.ymin = ymin;
+    m->plot.ymax = ymax;
+
+    double span = ymax - ymin;
+    for (int i = 0; i < UI_PLOT_W; i++) {
+        if (!valid[i]) {
+            m->plot.py[i] = -1;
+            continue;
+        }
+        double norm = (ys[i] - ymin) / span;
+        if (norm < -0.05 || norm > 1.05) {
+            m->plot.py[i] = -1;
+            continue;
+        }
+        int py = (int)round((double)(UI_PLOT_H - 1) * (1.0 - norm));
+        if (py < 0) py = 0;
+        if (py >= UI_PLOT_H) py = UI_PLOT_H - 1;
+        m->plot.py[i] = (int8_t)py;
+    }
+    m->plot.active = 1;
+    return 1;
+}
+
+static void draw_line_clipped(uint16_t *fb, int x0, int y0, int x1, int y1,
+                              uint16_t col, int clip_x0, int clip_x1,
+                              int clip_y0, int clip_y1) {
+    int dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+    int sx = (x0 < x1) ? 1 : -1;
+    int dy = -((y1 > y0) ? (y1 - y0) : (y0 - y1));
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+
+    for (;;) {
+        if (x0 >= clip_x0 && x0 < clip_x1 && y0 >= clip_y0 && y0 < clip_y1) {
+            fb[y0 * LCD_W + x0] = col;
+        }
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static int draw_plot_box(uint16_t *fb, const UIPlotEntry *pl, int px, int py,
+                         int box_w, int draw) {
+    int pw = (box_w < UI_PLOT_W) ? box_w : UI_PLOT_W;
+    int ph = UI_PLOT_H;
+    int total_h = ph + 14; /* 150x76 plot canvas + 12px caption below */
+    if (!draw) {
+        return total_h;
+    }
+
+    int cy0 = CHAT_TOP;
+    int cy1 = CHAT_BOTTOM;
+    draw_round_rect(fb, px, py, pw, ph, 2, COL_DRAWER_BG, COL_HEADER_BORDER, cy0, cy1);
+
+    /* Subtle 4x4 grid */
+    for (int g = 1; g < 4; g++) {
+        int gx = px + (pw * g) / 4;
+        int gy = py + (ph * g) / 4;
+        fill_span(fb, gy, px + 1, px + pw - 2, COL_PLOT_GRID, cy0, cy1);
+        for (int yy = py + 1; yy < py + ph - 1; yy++) {
+            if (yy >= cy0 && yy < cy1) {
+                fb[yy * LCD_W + gx] = COL_PLOT_GRID;
+            }
+        }
+    }
+
+    /* Draw X (y=0) and Y (x=0) axes if inside viewport */
+    if (pl->ymin <= 0.0 && pl->ymax >= 0.0) {
+        double ynorm = (0.0 - pl->ymin) / (pl->ymax - pl->ymin);
+        int zy = py + (int)round((double)(ph - 1) * (1.0 - ynorm));
+        if (zy > py && zy < py + ph - 1) {
+            fill_span(fb, zy, px + 1, px + pw - 2, COL_PLOT_AXIS, cy0, cy1);
+        }
+    }
+    if (pl->xmin <= 0.0 && pl->xmax >= 0.0) {
+        double xnorm = (0.0 - pl->xmin) / (pl->xmax - pl->xmin);
+        int zx = px + (int)round((double)(pw - 1) * xnorm);
+        if (zx > px && zx < px + pw - 1) {
+            for (int yy = py + 1; yy < py + ph - 1; yy++) {
+                if (yy >= cy0 && yy < cy1) {
+                    fb[yy * LCD_W + zx] = COL_PLOT_AXIS;
+                }
+            }
+        }
+    }
+
+    /* Connected curve segments (skip steep asymptote jumps > ph/2) */
+    int clip_y0 = (py + 1 > cy0) ? (py + 1) : cy0;
+    int clip_y1 = (py + ph - 1 < cy1) ? (py + ph - 1) : cy1;
+    int prev_x = -1, prev_y = -1;
+    for (int i = 0; i < pw; i++) {
+        int sidx = (pw == UI_PLOT_W) ? i : ((i * (UI_PLOT_W - 1)) / ((pw > 1) ? (pw - 1) : 1));
+        int sy = pl->py[sidx];
+        if (sy < 0) {
+            prev_x = -1;
+            prev_y = -1;
+            continue;
+        }
+        int cur_x = px + i;
+        int cur_y = py + sy;
+        if (cur_y <= py) cur_y = py + 1;
+        if (cur_y >= py + ph - 1) cur_y = py + ph - 2;
+        if (prev_x >= 0) {
+            int dy = cur_y - prev_y;
+            if (dy < 0) dy = -dy;
+            if (dy <= ph / 2) {
+                draw_line_clipped(fb, prev_x, prev_y, cur_x, cur_y, COL_PLOT_CURVE,
+                                  px + 1, px + pw - 1, clip_y0, clip_y1);
+            }
+        } else if (cur_x >= px + 1 && cur_x < px + pw - 1 &&
+                   cur_y >= clip_y0 && cur_y < clip_y1) {
+            fb[cur_y * LCD_W + cur_x] = COL_PLOT_CURVE;
+        }
+        prev_x = cur_x;
+        prev_y = cur_y;
+    }
+
+    char x0s[16], x1s[16], cap[64];
+    nspire_format_num(pl->xmin, x0s, sizeof(x0s));
+    nspire_format_num(pl->xmax, x1s, sizeof(x1s));
+    snprintf(cap, sizeof(cap), "y=%.20s [%.12s,%.12s]", pl->expr, x0s, x1s);
+    draw_text(fb, px + 2, py + ph + 3, cap, COL_CAS_PILL_TEXT, cy0, cy1);
+    return total_h;
+}
+
 /* =========================================================================
  * Unified Chat Bubble Measure & Render Engine
  * ========================================================================= */
 
 static void format_pill_label(const UIMsg *m, int is_pending, int slot,
-                              int show_drawer, char *out, size_t cap) {
+                              int show_drawer, int max_chars, char *out, size_t cap) {
     if (is_pending) {
         snprintf(out, cap, "...");
         return;
     }
-    snprintf(out, cap, "%s %c", m->calcs[slot].result, show_drawer ? 'v' : '>');
+    const char *res = m->calcs[slot].result;
+    char arrow = show_drawer ? 'v' : '>';
+    int rlen = (int)strlen(res);
+    if (max_chars > 6 && rlen + 2 > max_chars) {
+        int keep = max_chars - 5;
+        if (keep < 1) keep = 1;
+        if (keep > 64) keep = 64;
+        snprintf(out, cap, "%.*s... %c", keep, res, arrow);
+        return;
+    }
+    snprintf(out, cap, "%.96s %c", res, arrow);
 }
 
 static int calc_drawer_box(uint16_t *fb, const UIMsg *m, int dx, int dy, int dw, int draw) {
@@ -426,8 +691,9 @@ static int calc_drawer_box(uint16_t *fb, const UIMsg *m, int dx, int dy, int dw,
 
     int total_rows = 0;
     for (int k = 0; k < m->n_calcs; k++) {
-        char line_buf[128];
-        snprintf(line_buf, sizeof(line_buf), "C: %s = %s",
+        char line_buf[224];
+        snprintf(line_buf, sizeof(line_buf), "%s: %s = %s",
+                 m->calcs[k].is_cas ? "CAS" : "C",
                  m->calcs[k].expr, m->calcs[k].result);
         int len = (int)strlen(line_buf);
         int rows_k = (len + max_chars - 1) / max_chars;
@@ -443,8 +709,9 @@ static int calc_drawer_box(uint16_t *fb, const UIMsg *m, int dx, int dy, int dw,
                     COL_DRAWER_BG, COL_DRAWER_BORDER, CHAT_TOP, CHAT_BOTTOM);
     int cur_row = 0;
     for (int k = 0; k < m->n_calcs; k++) {
-        char line_buf[128];
-        snprintf(line_buf, sizeof(line_buf), "C: %s = %s",
+        char line_buf[224];
+        snprintf(line_buf, sizeof(line_buf), "%s: %s = %s",
+                 m->calcs[k].is_cas ? "CAS" : "C",
                  m->calcs[k].expr, m->calcs[k].result);
         int len = (int)strlen(line_buf);
         int rows_k = (len + max_chars - 1) / max_chars;
@@ -509,8 +776,11 @@ static int measure_or_draw_msg(uint16_t *fb, const UIMsg *m, int bx, int by, int
                 p++;
                 continue;
             }
-            char plabel[40];
-            format_pill_label(m, is_pending, slot, show_drawer, plabel, sizeof(plabel));
+            char plabel[104];
+            int max_pill_chars = (inner_w - 8) / FONT_CELL_W;
+            if (max_pill_chars > 96) max_pill_chars = 96;
+            format_pill_label(m, is_pending, slot, show_drawer, max_pill_chars,
+                              plabel, sizeof(plabel));
             int pill_text_w = (int)strlen(plabel) * FONT_CELL_W;
             int pill_w = pill_text_w + 8; /* 4px L/R pad inside pill */
             if (pill_w > inner_w) pill_w = inner_w;
@@ -524,10 +794,12 @@ static int measure_or_draw_msg(uint16_t *fb, const UIMsg *m, int bx, int by, int
             if (draw) {
                 int px = bx + BUBBLE_PAD_X + pen_x;
                 int py = by + pen_y - 1;
-                draw_round_rect(fb, px, py, pill_w, 11, 2,
-                                COL_PILL_BG, COL_PILL_BORDER, CHAT_TOP, CHAT_BOTTOM);
-                draw_text(fb, px + 4, py + 2, plabel, COL_PILL_TEXT,
-                          CHAT_TOP, CHAT_BOTTOM);
+                int is_cas_pill = (!is_pending && m->calcs[slot].is_cas);
+                uint16_t pbg  = is_cas_pill ? COL_CAS_PILL_BG : COL_PILL_BG;
+                uint16_t pbrd = is_cas_pill ? COL_CAS_PILL_BORDER : COL_PILL_BORDER;
+                uint16_t ptxt = is_cas_pill ? COL_CAS_PILL_TEXT : COL_PILL_TEXT;
+                draw_round_rect(fb, px, py, pill_w, 11, 2, pbg, pbrd, CHAT_TOP, CHAT_BOTTOM);
+                draw_text(fb, px + 4, py + 2, plabel, ptxt, CHAT_TOP, CHAT_BOTTOM);
             }
             pen_x += pill_w + 2;
             line_has_pill = 1;
@@ -582,6 +854,15 @@ static int measure_or_draw_msg(uint16_t *fb, const UIMsg *m, int bx, int by, int
 
     int last_row_h = line_has_pill ? (FONT_LINE_H + 2) : FONT_LINE_H;
     int text_end_y = pen_y + ((m->text_len > 0) ? last_row_h : FONT_LINE_H);
+
+    /* Optional inline 150x76 RGB565 <plot> curve */
+    if (m->is_ai && m->plot.active) {
+        int plot_h = draw_plot_box(fb, &m->plot, bx + BUBBLE_PAD_X, by + text_end_y + 2,
+                                   inner_w, draw);
+        int plot_w_used = (inner_w < UI_PLOT_W) ? inner_w : UI_PLOT_W;
+        if (plot_w_used > max_w) max_w = plot_w_used;
+        text_end_y += 2 + plot_h + 2;
+    }
 
     /* Optional KEY_NSPIRE_VAR inset drawer inside AI bubbles */
     if (show_drawer && m->is_ai && m->n_calcs > 0) {
@@ -677,9 +958,10 @@ static void render_header(UIState *ui) {
     draw_text(ui->fb, 6, 6, "nAI v2.1", COL_HEADER_TEXT, 0, HEADER_H);
 
     int badge_w = (int)strlen(ui->lang_badge) * FONT_CELL_W + 8;
+    if (badge_w < 20) badge_w = 20;
     draw_round_rect(ui->fb, 58, 3, badge_w, 13, 2,
-                    COL_BADGE_BG, COL_BADGE_BG, 0, HEADER_H);
-    draw_text(ui->fb, 62, 6, ui->lang_badge, COL_HEADER_TEXT, 0, HEADER_H);
+                    COL_BADGE_BG, COL_USER_BORDER, 0, HEADER_H);
+    draw_text(ui->fb, 62, 6, ui->lang_badge, COL_BADGE_TEXT, 0, HEADER_H);
 
     if (ui->show_calc_drawer) {
         int cx = 58 + badge_w + 4;

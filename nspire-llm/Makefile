@@ -14,7 +14,7 @@ GCCFLAGS  = -Wall -Wextra -O3 -marm -mcpu=arm926ej-s -msoft-float -DNSPIRE_CX2=$
 LDFLAGS   = -lm -Wl,--no-warn-rwx-segments
 ZEHNFLAGS = --name "$(EXE)" --uses-lcd-blit true
 
-OBJS = main.o ui.o
+OBJS = main.o ui.o cas_bridge.o
 
 .PHONY: all clean
 

@@ -33,6 +33,7 @@
 #include <string.h>
 #include <math.h>
 #include <ctype.h>
+#include "cas_bridge.h"
 #include "ui.h"
 
 #define EN_MODEL_Q4_PATH      "/documents/nspire-llm/en/model_q4.bin.tns"
@@ -62,9 +63,13 @@
 #define DEMO_PROMPT_LEGACY "Once upon a time"
 #define DEMO_PROMPT_V12 "<|user|>R = 100 ohms, I = 1 amp, V = ?<|assistant|>"
 
-#define CALC_MAX_EXPR   64
+#define CALC_MAX_EXPR   96
 #define CALC_OPEN_TAG   "<calc>"
 #define CALC_CLOSE_TAG  "</calc>"
+#define CAS_OPEN_TAG    "<cas>"
+#define CAS_CLOSE_TAG   "</cas>"
+#define PLOT_OPEN_TAG   "<plot>"
+#define PLOT_CLOSE_TAG  "</plot>"
 #define BOS_ID          1
 #define EOS_ID          2
 #define USER_TAG_ID     4
@@ -1742,197 +1747,31 @@ static int encode_text(const Tokenizer *t, const char *text, int bos,
 }
 
 /* =========================================================================
- * Lightweight Recursive-Descent Arithmetic Evaluator (<calc> Hook)
+ * Extended Real Math Evaluator Wrappers (backed by cas_bridge.c)
  * ========================================================================= */
 
-typedef struct {
-    const char *p;
-    int err;
-    int depth;
-} MathParser;
-
-static void skip_ws(MathParser *mp) {
-    while (*mp->p == ' ' || *mp->p == '\t' || *mp->p == '\n' || *mp->p == '\r') {
-        mp->p++;
-    }
-}
-
-static double parse_expr(MathParser *mp);
-
-static double parse_primary(MathParser *mp) {
-    skip_ws(mp);
-    if (mp->err) {
-        return 0.0;
-    }
-
-    if (*mp->p == '(') {
-        if (++mp->depth > 32) {
-            mp->err = 1;
-            return 0.0;
-        }
-        mp->p++;
-        double val = parse_expr(mp);
-        skip_ws(mp);
-        if (*mp->p != ')') {
-            mp->err = 1;
-            return 0.0;
-        }
-        mp->p++;
-        mp->depth--;
-        return val;
-    }
-
-    /* Only accept leading digit or '.' here; signs are handled by parse_unary. */
-    if (!isdigit((unsigned char)*mp->p) && *mp->p != '.') {
-        mp->err = 1;
-        return 0.0;
-    }
-
-    char *endptr = NULL;
-    double val = strtod(mp->p, &endptr);
-    if (endptr == mp->p) {
-        mp->err = 1;
-        return 0.0;
-    }
-    mp->p = endptr;
-    return val;
-}
-
-static double parse_unary(MathParser *mp);
-
-static double parse_power(MathParser *mp) {
-    double base = parse_primary(mp);
-    skip_ws(mp);
-    if (!mp->err && *mp->p == '^') {
-        mp->p++;
-        double exp_val = parse_unary(mp);
-        if (!mp->err) {
-            base = pow(base, exp_val);
-        }
-    }
-    return base;
-}
-
-static double parse_unary(MathParser *mp) {
-    skip_ws(mp);
-    if (mp->err) {
-        return 0.0;
-    }
-    if (*mp->p == '+') {
-        mp->p++;
-        return parse_unary(mp);
-    }
-    if (*mp->p == '-') {
-        mp->p++;
-        return -parse_unary(mp);
-    }
-    return parse_power(mp);
-}
-
-static double parse_term(MathParser *mp) {
-    double left = parse_unary(mp);
-    for (;;) {
-        skip_ws(mp);
-        if (mp->err) {
-            return 0.0;
-        }
-        char op = *mp->p;
-        if (op != '*' && op != '/') {
-            break;
-        }
-        mp->p++;
-        double right = parse_unary(mp);
-        if (mp->err) {
-            return 0.0;
-        }
-        if (op == '*') {
-            left *= right;
-        } else {
-            if (right == 0.0) {
-                mp->err = 2; /* division by zero */
-                return 0.0;
-            }
-            left /= right;
-        }
-    }
-    return left;
-}
-
-static double parse_expr(MathParser *mp) {
-    double left = parse_term(mp);
-    for (;;) {
-        skip_ws(mp);
-        if (mp->err) {
-            return 0.0;
-        }
-        char op = *mp->p;
-        if (op != '+' && op != '-') {
-            break;
-        }
-        mp->p++;
-        double right = parse_term(mp);
-        if (mp->err) {
-            return 0.0;
-        }
-        if (op == '+') {
-            left += right;
-        } else {
-            left -= right;
-        }
-    }
-    return left;
-}
-
 /*
- * Evaluate an ASCII arithmetic expression (+, -, *, /, ^, unary +/-, parentheses).
- * Sets `*err` to 0 on success, 1 on syntax/depth error, 2 on division by zero,
- * or 3 on non-finite overflow.
+ * Evaluate an ASCII arithmetic/scientific expression via cas_bridge's shared
+ * parser (`+`, `-`, `*`, `/`, `^`, trig, log, sqrt, pi, e).
  */
 static double eval_math_expr(const char *expr, int *err) {
-    MathParser mp;
-    mp.p = expr;
-    mp.err = 0;
-    mp.depth = 0;
-
-    if (!expr) {
-        if (err) *err = 1;
-        return 0.0;
-    }
-
-    double val = parse_expr(&mp);
-    skip_ws(&mp);
-    if (!mp.err && *mp.p != '\0') {
-        mp.err = 1;
-    }
-    if (!mp.err && !isfinite(val)) {
-        mp.err = 3;
-    }
-    if (err) {
-        *err = mp.err;
-    }
-    return mp.err ? 0.0 : val;
+    return nspire_eval_expr(expr, 0.0, 0, err);
 }
 
 static void format_calc_result(double val, char *buf, size_t cap) {
-    if (fabs(val) < 1e-12) {
-        val = 0.0;
-    }
-    double rounded = round(val);
-    if (fabs(val - rounded) < 1e-9 && fabs(rounded) < 1e15) {
-        snprintf(buf, cap, "%.0f", rounded);
-    } else {
-        snprintf(buf, cap, "%.6g", val);
-    }
+    nspire_format_num(val, buf, cap);
 }
 
 /* =========================================================================
- * Generation Loop with <calc>...</calc> State Machine
+ * Generation Loop with <calc>, <cas>, and <plot> Tag State Machine
  * ========================================================================= */
 
 typedef enum {
-    CALC_STATE_NORMAL = 0,
-    CALC_STATE_IN_CALC = 1
-} CalcState;
+    TAG_STATE_NORMAL = 0,
+    TAG_STATE_IN_CALC = 1,
+    TAG_STATE_IN_CAS = 2,
+    TAG_STATE_IN_PLOT = 3
+} TagState;
 
 static void append_tail(char *tail, size_t cap, const char *s) {
     size_t tlen = strlen(tail);
@@ -1979,26 +1818,58 @@ static int has_stop_sequence(const char *tail) {
            strstr(tail, "\nQ:") != NULL;
 }
 
-static int suffix_calc_prefix_len(const char *s, size_t slen) {
-    const char *tag = CALC_OPEN_TAG; /* "<calc>", len 6 */
-    for (int k = 5; k >= 1; k--) {
-        if (slen >= (size_t)k && memcmp(s + slen - k, tag, (size_t)k) == 0) {
-            return k;
+static int suffix_tag_prefix_len(const char *s, size_t slen) {
+    static const char *const tags[3] = { CALC_OPEN_TAG, PLOT_OPEN_TAG, CAS_OPEN_TAG };
+    int best = 0;
+    for (int t = 0; t < 3; t++) {
+        size_t tlen = strlen(tags[t]);
+        for (int k = (int)tlen - 1; k >= 1; k--) {
+            if (slen >= (size_t)k && memcmp(s + slen - k, tags[t], (size_t)k) == 0) {
+                if (k > best) best = k;
+                break;
+            }
         }
     }
-    return 0;
+    return best;
+}
+
+static int contains_any_open_tag(const char *s) {
+    return strstr(s, CALC_OPEN_TAG) != NULL ||
+           strstr(s, CAS_OPEN_TAG) != NULL ||
+           strstr(s, PLOT_OPEN_TAG) != NULL;
+}
+
+static char *find_earliest_open_tag(char *s, TagState *out_state, const char **out_tag) {
+    static const struct {
+        const char *tag;
+        TagState    state;
+    } table[3] = {
+        { CALC_OPEN_TAG, TAG_STATE_IN_CALC },
+        { CAS_OPEN_TAG,  TAG_STATE_IN_CAS  },
+        { PLOT_OPEN_TAG, TAG_STATE_IN_PLOT }
+    };
+    char *best = NULL;
+    for (int i = 0; i < 3; i++) {
+        char *hit = strstr(s, table[i].tag);
+        if (hit != NULL && (best == NULL || hit < best)) {
+            best = hit;
+            *out_state = table[i].state;
+            *out_tag = table[i].tag;
+        }
+    }
+    return best;
 }
 
 /*
- * Handle a newly sampled piece while in CALC_STATE_NORMAL.
- * Buffers partial "<calc" prefixes so raw "<calc>" never flashes inside UI bubbles.
- * Returns 1 to continue generation, 0 if a stop sequence was encountered.
+ * Handle a newly sampled piece while in TAG_STATE_NORMAL.
+ * Buffers partial "<calc"/"<cas"/"<plot" prefixes so raw tags never flash inside UI bubbles.
+ * Returns 1 to continue generation, 0 if a stop sequence or nested-tag loop fired.
  */
 static int handle_normal_piece(UIState *ui, int ai_idx, const char *piece,
-                               CalcState *calc_state, char *tail_buf,
+                               TagState *tag_state, char *tail_buf,
                                size_t tail_cap, char *pending_tag,
-                               size_t pending_cap, char *calc_expr_buf,
-                               size_t calc_buf_cap, size_t *calc_len) {
+                               size_t pending_cap, char *expr_buf,
+                               size_t expr_buf_cap, size_t *expr_len) {
     char clean[128];
     sanitize_piece_ascii(piece, clean, sizeof(clean));
     if (clean[0] == '\0') {
@@ -2010,7 +1881,9 @@ static int handle_normal_piece(UIState *ui, int ai_idx, const char *piece,
     if (has_stop_sequence(tail_buf)) {
         return 0;
     }
-    if (strcmp(clean, CALC_CLOSE_TAG) == 0) {
+    if (strcmp(clean, CALC_CLOSE_TAG) == 0 ||
+        strcmp(clean, CAS_CLOSE_TAG) == 0 ||
+        strcmp(clean, PLOT_CLOSE_TAG) == 0) {
         ui_render(ui);
         return 1;
     }
@@ -2019,38 +1892,42 @@ static int handle_normal_piece(UIState *ui, int ai_idx, const char *piece,
     snprintf(work, sizeof(work), "%s%s", pending_tag, clean);
     pending_tag[0] = '\0';
 
-    char *open = strstr(work, CALC_OPEN_TAG);
+    TagState next_state = TAG_STATE_NORMAL;
+    const char *open_tag = NULL;
+    char *open = find_earliest_open_tag(work, &next_state, &open_tag);
     if (open != NULL) {
         *open = '\0';
         if (work[0] != '\0') {
             ui_msg_append_text(ui, ai_idx, work);
         }
-        const char *after = open + strlen(CALC_OPEN_TAG);
-        /* Nested <calc> emitted inside the same chunk: abort degenerate loop cleanly. */
-        if (strstr(after, CALC_OPEN_TAG) != NULL) {
+        const char *after = open + strlen(open_tag);
+        /* Nested opening tag emitted inside the same chunk: abort degenerate loop cleanly. */
+        if (contains_any_open_tag(after)) {
             ui_msg_set_calc_pending(ui, ai_idx, 0);
             ui_msg_append_text(ui, ai_idx, " [loop stopped]");
-            *calc_state = CALC_STATE_NORMAL;
-            *calc_len = 0;
-            calc_expr_buf[0] = '\0';
+            *tag_state = TAG_STATE_NORMAL;
+            *expr_len = 0;
+            expr_buf[0] = '\0';
             tail_buf[0] = '\0';
             ui_render(ui);
             return 0;
         }
 
-        *calc_state = CALC_STATE_IN_CALC;
-        *calc_len = 0;
-        calc_expr_buf[0] = '\0';
-        ui_msg_set_calc_pending(ui, ai_idx, 1);
+        *tag_state = next_state;
+        *expr_len = 0;
+        expr_buf[0] = '\0';
+        if (next_state != TAG_STATE_IN_PLOT) {
+            ui_msg_set_calc_pending(ui, ai_idx, 1);
+        }
 
         if (*after != '\0') {
             size_t alen = strlen(after);
-            size_t max_keep = (calc_buf_cap > 1) ? (calc_buf_cap - 1) : 0;
+            size_t max_keep = (expr_buf_cap > 1) ? (expr_buf_cap - 1) : 0;
             if (alen > CALC_MAX_EXPR + 8) alen = CALC_MAX_EXPR + 8;
             if (alen > max_keep) alen = max_keep;
-            memcpy(calc_expr_buf, after, alen);
-            calc_expr_buf[alen] = '\0';
-            *calc_len = alen;
+            memcpy(expr_buf, after, alen);
+            expr_buf[alen] = '\0';
+            *expr_len = alen;
         }
         tail_buf[0] = '\0';
         ui_render(ui);
@@ -2058,7 +1935,7 @@ static int handle_normal_piece(UIState *ui, int ai_idx, const char *piece,
     }
 
     size_t wlen = strlen(work);
-    int hold = suffix_calc_prefix_len(work, wlen);
+    int hold = suffix_tag_prefix_len(work, wlen);
     if (hold > 0 && (size_t)hold < pending_cap) {
         memcpy(pending_tag, work + wlen - hold, (size_t)hold);
         pending_tag[hold] = '\0';
@@ -2087,35 +1964,43 @@ static void update_live_tok_status(UIState *ui, const NspireTimer *timer,
 }
 
 /*
- * Resolve a closed <calc>expr</calc> block:
- *   1. Evaluate `expr` in C via eval_math_expr().
- *   2. Replace the pending pill in the AI bubble with `[ val_str > ]` and store
- *      `"expr"` + `"val_str"` for the KEY_NSPIRE_VAR inset drawer.
- *   3. Tokenize `" = <res></calc>"` and feed through forward() to update the
- *      KV cache before resuming autoregressive generation.
+ * Resolve a closed <calc>, <cas>, or <plot> span, update the AI bubble UI, and
+ * feed the tool result back through forward() so the KV cache stays in sync.
  */
-static float *resolve_and_inject_calc(Model *m, RunState *s, const Tokenizer *tok,
-                                      UIState *ui, int ai_idx, const char *expr,
-                                      int *pos, int steps, int *last_token,
-                                      int *aborted) {
-    int err = 0;
-    double res = eval_math_expr(expr, &err);
+static float *resolve_and_inject_tag(Model *m, RunState *s, const Tokenizer *tok,
+                                     UIState *ui, int ai_idx, TagState kind,
+                                     const char *expr, int *pos, int steps,
+                                     int *last_token, int *aborted) {
+    char inject_str[128];
 
-    char val_str[32];
-    if (err == 0) {
-        format_calc_result(res, val_str, sizeof(val_str));
+    if (kind == TAG_STATE_IN_CALC) {
+        int err = 0;
+        double res = eval_math_expr(expr, &err);
+        char val_str[32];
+        if (err == 0) {
+            format_calc_result(res, val_str, sizeof(val_str));
+        } else {
+            snprintf(val_str, sizeof(val_str), "ERR");
+        }
+        ui_msg_add_calc(ui, ai_idx, expr, val_str);
+        snprintf(inject_str, sizeof(inject_str), " = %s%s", val_str, CALC_CLOSE_TAG);
+    } else if (kind == TAG_STATE_IN_CAS) {
+        char val_str[UI_CALC_RES_CAP];
+        if (!cas_eval(expr, val_str, sizeof(val_str)) && val_str[0] == '\0') {
+            snprintf(val_str, sizeof(val_str), "ERR");
+        }
+        ui_msg_add_cas(ui, ai_idx, expr, val_str);
+        snprintf(inject_str, sizeof(inject_str), " = %s%s", val_str, CAS_CLOSE_TAG);
     } else {
-        snprintf(val_str, sizeof(val_str), "ERR");
+        if (!ui_msg_set_plot(ui, ai_idx, expr)) {
+            ui_msg_append_text(ui, ai_idx, " [plot err]");
+        }
+        snprintf(inject_str, sizeof(inject_str), "%s", PLOT_CLOSE_TAG);
     }
-
-    ui_msg_add_calc(ui, ai_idx, expr, val_str);
     ui_render(ui);
 
-    char inject_str[64];
-    snprintf(inject_str, sizeof(inject_str), " = %s%s", val_str, CALC_CLOSE_TAG);
-
-    int inject_tokens[64];
-    int n_inj = encode_text(tok, inject_str, 0, 0, inject_tokens, 64);
+    int inject_tokens[96];
+    int n_inj = encode_text(tok, inject_str, 0, 0, inject_tokens, 96);
     float *logits = NULL;
 
     for (int i = 0; i < n_inj && *pos < steps; i++) {
@@ -2131,36 +2016,42 @@ static float *resolve_and_inject_calc(Model *m, RunState *s, const Tokenizer *to
 }
 
 /*
- * Handle a newly sampled piece while in CALC_STATE_IN_CALC.
- * Guards against nested <calc> repetition loops before closing </calc>.
+ * Handle a newly sampled piece while inside <calc>, <cas>, or <plot>.
+ * Guards against nested opening tags before the closing tag arrives.
  * Returns 1 to continue generation, 0 if loop guard / stop sequence / abort fired.
  */
-static int handle_in_calc_piece(Model *m, RunState *s, const Tokenizer *tok,
-                                UIState *ui, int ai_idx, const char *piece,
-                                CalcState *calc_state, char *tail_buf,
-                                size_t tail_cap, char *pending_tag,
-                                size_t pending_cap, char *calc_expr_buf,
-                                size_t calc_buf_cap, size_t *calc_len,
-                                int *pos, int steps, int *token,
-                                int *gen_count, const NspireTimer *timer,
-                                int *aborted) {
+static int handle_in_tag_piece(Model *m, RunState *s, const Tokenizer *tok,
+                               UIState *ui, int ai_idx, const char *piece,
+                               TagState *tag_state, char *tail_buf,
+                               size_t tail_cap, char *pending_tag,
+                               size_t pending_cap, char *expr_buf,
+                               size_t expr_buf_cap, size_t *expr_len,
+                               int *pos, int steps, int *token,
+                               int *gen_count, const NspireTimer *timer,
+                               int *aborted) {
     char clean_c[128];
     sanitize_piece_ascii(piece, clean_c, sizeof(clean_c));
     size_t plen = strlen(clean_c);
-    size_t room = (calc_buf_cap - 1) - *calc_len;
+    size_t room = (expr_buf_cap - 1) - *expr_len;
     size_t copy_n = (plen < room) ? plen : room;
-    memcpy(calc_expr_buf + *calc_len, clean_c, copy_n);
-    *calc_len += copy_n;
-    calc_expr_buf[*calc_len] = '\0';
+    memcpy(expr_buf + *expr_len, clean_c, copy_n);
+    *expr_len += copy_n;
+    expr_buf[*expr_len] = '\0';
 
-    char *close_tag = strstr(calc_expr_buf, CALC_CLOSE_TAG);
-    char *nested_open = strstr(calc_expr_buf, CALC_OPEN_TAG);
+    const char *close_lit = CALC_CLOSE_TAG;
+    if (*tag_state == TAG_STATE_IN_CAS) close_lit = CAS_CLOSE_TAG;
+    else if (*tag_state == TAG_STATE_IN_PLOT) close_lit = PLOT_CLOSE_TAG;
+
+    char *close_tag = strstr(expr_buf, close_lit);
+    TagState dummy_st = TAG_STATE_NORMAL;
+    const char *dummy_tag = NULL;
+    char *nested_open = find_earliest_open_tag(expr_buf, &dummy_st, &dummy_tag);
     if (nested_open != NULL && (close_tag == NULL || nested_open < close_tag)) {
         ui_msg_set_calc_pending(ui, ai_idx, 0);
         ui_msg_append_text(ui, ai_idx, " [loop stopped]");
-        *calc_state = CALC_STATE_NORMAL;
-        *calc_len = 0;
-        calc_expr_buf[0] = '\0';
+        *tag_state = TAG_STATE_NORMAL;
+        *expr_len = 0;
+        expr_buf[0] = '\0';
         tail_buf[0] = '\0';
         pending_tag[0] = '\0';
         ui_render(ui);
@@ -2169,39 +2060,40 @@ static int handle_in_calc_piece(Model *m, RunState *s, const Tokenizer *tok,
 
     if (close_tag != NULL) {
         *close_tag = '\0';
-        float *inj_logits = resolve_and_inject_calc(
-            m, s, tok, ui, ai_idx, calc_expr_buf, pos, steps, token, aborted);
-        *calc_state = CALC_STATE_NORMAL;
-        *calc_len = 0;
-        calc_expr_buf[0] = '\0';
+        TagState resolved_kind = *tag_state;
+        float *inj_logits = resolve_and_inject_tag(
+            m, s, tok, ui, ai_idx, resolved_kind, expr_buf, pos, steps, token, aborted);
+        *tag_state = TAG_STATE_NORMAL;
+        *expr_len = 0;
+        expr_buf[0] = '\0';
         tail_buf[0] = '\0';
         pending_tag[0] = '\0';
 
         if (*aborted || *pos >= steps || !inj_logits) {
             return 0;
         }
-        int after_calc = argmax(inj_logits, m->cfg.vocab_size);
-        if (is_stop_token(tok, after_calc)) {
+        int after_tag = argmax(inj_logits, m->cfg.vocab_size);
+        if (is_stop_token(tok, after_tag)) {
             return 0;
         }
-        const char *after_piece = decode_token(tok, *token, after_calc);
+        const char *after_piece = decode_token(tok, *token, after_tag);
         if (is_stop_piece(after_piece)) {
             return 0;
         }
         (*gen_count)++;
-        *token = after_calc;
+        *token = after_tag;
         update_live_tok_status(ui, timer, *gen_count, 0);
-        return handle_normal_piece(ui, ai_idx, after_piece, calc_state, tail_buf,
+        return handle_normal_piece(ui, ai_idx, after_piece, tag_state, tail_buf,
                                    tail_cap, pending_tag, pending_cap,
-                                   calc_expr_buf, calc_buf_cap, calc_len);
+                                   expr_buf, expr_buf_cap, expr_len);
     }
 
-    if (*calc_len >= CALC_MAX_EXPR) {
+    if (*expr_len >= CALC_MAX_EXPR) {
         ui_msg_set_calc_pending(ui, ai_idx, 0);
         ui_msg_append_text(ui, ai_idx, " [calc limit] ");
-        *calc_state = CALC_STATE_NORMAL;
-        *calc_len = 0;
-        calc_expr_buf[0] = '\0';
+        *tag_state = TAG_STATE_NORMAL;
+        *expr_len = 0;
+        expr_buf[0] = '\0';
         tail_buf[0] = '\0';
         pending_tag[0] = '\0';
     }
@@ -2213,9 +2105,9 @@ static int handle_in_calc_piece(Model *m, RunState *s, const Tokenizer *tok,
  * Execute one full prompt-to-answer inference turn with per-turn KV cache reset:
  *   1. Resets RunState.kv_pos = 0 and clears KV buffers for a full 256-token window.
  *   2. Appends user and streaming AI bubbles to UIState without clearing scrollback.
- *   3. Runs prefill + greedy argmax decoding, intercepting <calc>...</calc> spans,
- *      re-injecting `" = <res></calc>"` into the KV cache, and guarding against
- *      nested-<calc> loops or ESC user aborts.
+ *   3. Runs prefill + greedy argmax decoding, intercepting <calc>, <cas>, and <plot>
+ *      blocks, re-injecting tool results into the KV cache, and guarding against
+ *      nested-tag loops or ESC user aborts.
  */
 static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                            UIState *ui, const char *display_user, const char *prompt) {
@@ -2249,7 +2141,7 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     int gen_count = 0;
     int aborted = 0;
 
-    CalcState calc_state = CALC_STATE_NORMAL;
+    TagState tag_state = TAG_STATE_NORMAL;
     char tail_buf[32] = {0};
     char pending_tag[16] = {0};
     char calc_expr_buf[CALC_MAX_EXPR + 16] = {0};
@@ -2284,20 +2176,20 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
         token = next;
         update_live_tok_status(ui, &timer, gen_count, 0);
 
-        if (calc_state == CALC_STATE_NORMAL) {
-            if (!handle_normal_piece(ui, ai_idx, piece, &calc_state, tail_buf,
+        if (tag_state == TAG_STATE_NORMAL) {
+            if (!handle_normal_piece(ui, ai_idx, piece, &tag_state, tail_buf,
                                      sizeof(tail_buf), pending_tag,
                                      sizeof(pending_tag), calc_expr_buf,
                                      sizeof(calc_expr_buf), &calc_len)) {
                 break;
             }
         } else {
-            if (!handle_in_calc_piece(m, s, tok, ui, ai_idx, piece, &calc_state,
-                                      tail_buf, sizeof(tail_buf), pending_tag,
-                                      sizeof(pending_tag), calc_expr_buf,
-                                      sizeof(calc_expr_buf), &calc_len,
-                                      &s->kv_pos, steps, &token, &gen_count,
-                                      &timer, &aborted)) {
+            if (!handle_in_tag_piece(m, s, tok, ui, ai_idx, piece, &tag_state,
+                                     tail_buf, sizeof(tail_buf), pending_tag,
+                                     sizeof(pending_tag), calc_expr_buf,
+                                     sizeof(calc_expr_buf), &calc_len,
+                                     &s->kv_pos, steps, &token, &gen_count,
+                                     &timer, &aborted)) {
                 break;
             }
         }
@@ -2343,6 +2235,50 @@ static void run_direct_calc(UIState *ui, const char *display_user, const char *e
     ui_msg_add_calc(ui, ai_idx, expr, val_str);
     ui_set_status(ui, "CALC 0ms");
     ui_render(ui);
+}
+
+/* Instant Direct CAS Mode (`= cas <expr>` or `cas <expr>`): evaluates symbolically & shows cyan pill. */
+static void run_direct_cas(UIState *ui, const char *display_user, const char *expr) {
+    ui_add_msg(ui, 0, display_user);
+
+    char res_buf[UI_CALC_RES_CAP];
+    int ok = cas_eval(expr, res_buf, sizeof(res_buf));
+    if (!ok) {
+        char err_msg[128];
+        snprintf(err_msg, sizeof(err_msg), "CAS error: %s", res_buf[0] ? res_buf : "unsupported");
+        ui_add_msg(ui, 1, err_msg);
+        ui_set_status(ui, "CAS ERR");
+        ui_render(ui);
+        return;
+    }
+
+    int ai_idx = ui_add_msg(ui, 1, "");
+    ui_msg_add_cas(ui, ai_idx, expr, res_buf);
+    ui_set_status(ui, "CAS OK");
+    ui_render(ui);
+}
+
+/* Instant Direct Plot Mode (`= plot <expr[, xmin, xmax]>` or `plot <expr>`): inline 150x76 curve. */
+static void run_direct_plot(UIState *ui, const char *display_user, const char *spec) {
+    ui_add_msg(ui, 0, display_user);
+    int ai_idx = ui_add_msg(ui, 1, "");
+    if (!ui_msg_set_plot(ui, ai_idx, spec)) {
+        ui_msg_append_text(ui, ai_idx, "Plot error: invalid expression or domain.");
+        ui_set_status(ui, "PLOT ERR");
+    } else {
+        ui_set_status(ui, "PLOT OK");
+    }
+    ui_render(ui);
+}
+
+static int starts_with_kw_ci(const char *s, const char *kw) {
+    size_t klen = strlen(kw);
+    for (size_t i = 0; i < klen; i++) {
+        if (s[i] == '\0' || tolower((unsigned char)s[i]) != tolower((unsigned char)kw[i])) {
+            return 0;
+        }
+    }
+    return s[klen] == '\0' || isspace((unsigned char)s[klen]);
 }
 
 static void format_idle_status(const Model *m, char *buf, size_t cap) {
@@ -2647,10 +2583,44 @@ int main(void) {
         } else if (cmd[0] == '=') {
             char *expr = trim_whitespace(cmd + 1);
             if (expr[0] == '\0') {
-                ui_add_msg(&g_ui, 1, "Usage: = <expression>");
+                ui_add_msg(&g_ui, 1, "Usage: = <expr> | = cas <expr> | = plot <expr>");
                 ui_render(&g_ui);
+            } else if (starts_with_kw_ci(expr, "cas")) {
+                char *cas_e = trim_whitespace(expr + 3);
+                if (cas_e[0] == '\0') {
+                    ui_add_msg(&g_ui, 1, "Usage: = cas <expr>");
+                    ui_render(&g_ui);
+                } else {
+                    run_direct_cas(&g_ui, cmd, cas_e);
+                }
+            } else if (starts_with_kw_ci(expr, "plot")) {
+                char *plot_e = trim_whitespace(expr + 4);
+                if (plot_e[0] == '\0') {
+                    ui_add_msg(&g_ui, 1, "Usage: = plot <expr[, xmin, xmax]>");
+                    ui_render(&g_ui);
+                } else {
+                    run_direct_plot(&g_ui, cmd, plot_e);
+                }
             } else {
                 run_direct_calc(&g_ui, cmd, expr);
+            }
+        } else if (starts_with_kw_ci(cmd, "cas") || starts_with_kw_ci(cmd, "/cas")) {
+            size_t off = (cmd[0] == '/') ? 4u : 3u;
+            char *cas_e = trim_whitespace(cmd + off);
+            if (cas_e[0] == '\0') {
+                ui_add_msg(&g_ui, 1, "Usage: cas <expr>");
+                ui_render(&g_ui);
+            } else {
+                run_direct_cas(&g_ui, cmd, cas_e);
+            }
+        } else if (starts_with_kw_ci(cmd, "plot") || starts_with_kw_ci(cmd, "/plot")) {
+            size_t off = (cmd[0] == '/') ? 5u : 4u;
+            char *plot_e = trim_whitespace(cmd + off);
+            if (plot_e[0] == '\0') {
+                ui_add_msg(&g_ui, 1, "Usage: plot <expr[, xmin, xmax]>");
+                ui_render(&g_ui);
+            } else {
+                run_direct_plot(&g_ui, cmd, plot_e);
             }
         } else if (strncmp(cmd, "/calc", 5) == 0 &&
                    (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
