@@ -1,13 +1,13 @@
 /*
- * nAI v1.3 — Native TI-Nspire 320x240 RGB565 Framebuffer Chat UI
+ * nAI v2.1 — Native TI-Nspire 320x240 RGB565 Framebuffer Chat UI
  *
  * Renders via libndls lcd_init(SCR_320x240_565) + lcd_blit(fb, SCR_320x240_565).
  * Features:
  *   - Dark Slate RGB565 theme with scanline-stepped rounded bubbles (r=4px)
  *   - Inline clickable/toggleable <calc> result pills: [ result > ]
  *   - KEY_NSPIRE_VAR toggles inset calculation drawer: "C: expr = result"
- *   - KEY_NSPIRE_MENU opens STEM quick-insert modal overlay
- *   - KEY_NSPIRE_TAB switches EN/FR, Up/Down scrolls, ESC aborts generation
+ *   - KEY_NSPIRE_MENU opens STEM quick-insert modal overlay w/ smart cursor
+ *   - KEY_NSPIRE_TAB switches EN/FR, KEY_NSPIRE_DOC clears chat, ESC aborts
  */
 
 #include "ui.h"
@@ -160,6 +160,7 @@ static void fill_rect(uint16_t *fb, int x, int y, int w, int h, uint16_t col,
     }
 }
 
+/* Compute horizontal pixel inset for scanline-stepped rounded corners (r=2 or r=4). */
 static int corner_inset(int row, int h, int r) {
     int d = (row < h - 1 - row) ? row : (h - 1 - row);
     if (d >= r) {
@@ -936,6 +937,7 @@ void ui_select_menu_item(UIState *ui, int idx, UIAction *out_act) {
     }
 }
 
+/* Poll TI-Nspire keys, handle edge-triggered shortcuts (VAR/MENU/TAB/DOC/ESC) and repeat. */
 UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     static int prev_var = 0, prev_menu = 0, prev_tab = 0, prev_doc = 0;
     static int prev_esc = 0, prev_enter = 0, prev_up = 0, prev_down = 0;
@@ -1105,6 +1107,7 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     return act;
 }
 
+/* Non-blocking keypad poll invoked between forward() tokens: returns 1 if ESC is pressed. */
 int ui_check_gen_keys(UIState *ui) {
     static int prev_var = 0;
     if (isKeyPressed(KEY_NSPIRE_ESC)) {

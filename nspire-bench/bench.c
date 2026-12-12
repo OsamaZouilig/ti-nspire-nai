@@ -1,3 +1,12 @@
+/*
+ * nspire-bench: Hardware Capability & INT8 SMLABB Throughput Benchmark
+ *
+ * Measures two critical TI-Nspire limits under Ndless using the crystal-locked
+ * 32,768 Hz SP804 timer (unaffected by CPU clock scaling):
+ *   1. Largest contiguous malloc() heap allocation + XOR checksum verification.
+ *   2. Raw INT8 MatMul throughput (512x512 x 1,000 iters = 262.144M MACs) using
+ *      zero-spill 2-row tiled ARMv5TE SMLABB loops matching nspire_llm.tns.
+ */
 #include <os.h>
 #include <stdint.h>
 #include <stdlib.h>

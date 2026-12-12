@@ -1,21 +1,24 @@
 /*
- * nspire-llm: Minimal Quantized (Q8_0) Transformer Inference Engine for TI-Nspire
+ * nAI v2.1 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
  *
- * Step 4: Interactive Keypad Prompting, Clean Byte-Token Decoding, and
- *         Native C <calc>...</calc> Tool-Calling & Arithmetic Evaluator Hook.
+ * Architecture & Hardware Target:
+ *   - Runs natively offline on TI-Nspire CX / CX II CAS (32-bit ARM926EJ-S,
+ *     no hardware FPU, ~22–24 MB max contiguous malloc(), 32,768 Hz crystal timer).
+ *   - Supports 4-bit Q4_0 ("NSQ4" v1: 18 B per 32-weight block = fp16 scale +
+ *     16 packed nibbles) for the ~35.93M-param v2.0/v2.1 models, plus full
+ *     backwards compatibility with 8-bit Q8_0 ("NSQ8" v1) v1.2 models.
  *
- * Designed for TI-Nspire CX CAS (24 MB contiguous malloc limit, 132 MHz ARM926EJ-S)
- * and TI-Nspire CX II CAS (396 MHz ARM926EJ-S).
- *
- * Key design choices:
- *   1. Per-layer malloc(): each Q8 weight matrix is allocated separately so the
- *      ~16 MB model never requires a single giant contiguous heap block.
- *   2. Zero-float matmul(): Q8_0 weights (int8_t, block=32) and dynamic Q8_0
- *      activations (int8_t, block=32) with Q16.16 int32_t scales are multiplied
- *      using pure integer ARMv5TE SMLABB/MLA accumulation. Only a single float
- *      conversion happens once per output row outside the inner loops.
- *   3. Capped seq_len=256 & INT8 KV cache: keeps KV cache under ~1 MB.
- *   4. Zero-leak multi-turn loop: all buffers are allocated once at startup.
+ * Key Design Choices:
+ *   1. Three-tier model loader (load_model): prefers a single contiguous RAM
+ *      blob to eliminate flash fread/fseek overhead, falling back cleanly to
+ *      per-tensor RAM allocation and finally single-layer flash streaming.
+ *   2. Zero-spill ARMv5TE DSP kernels: 2-row tiled dot32_2row_q4 / dot32_2row_q8
+ *      accumulate integer MACs via single-cycle SMLABB with fixed-point scales
+ *      (Q8.24 / Q16.16) so soft-float conversion happens only once per row.
+ *   3. Per-turn INT8 KV cache reset: every submitted prompt resets kv_pos to 0
+ *      so each question enjoys the full 256-token context window while keeping
+ *      visual chat bubbles and <calc> drawers intact in the RGB565 UI.
+ *   4. Native <calc>...</calc> tool-calling & instant `=` C math evaluator.
  */
 
 #if !defined(NSPIRE_HOST_TEST)
@@ -484,6 +487,18 @@ static const char *load_mode_name(LoadMode mode) {
     return "Unknown";
 }
 
+/*
+ * Load a quantized NSQ4 ("NSQ4") or NSQ8 ("NSQ8") binary model checkpoint.
+ *
+ * Binary layout:
+ *   - 44-byte Q8Header (11 int32 fields: magic, version, dim, hidden_dim,
+ *     n_layers, n_heads, n_kv_heads, vocab_size, seq_len, shared_weights, group_size)
+ *   - token_emb[vocab_size, dim] (quantized)
+ *   - n_layers x (rms_att[dim] f32, rms_ffn[dim] f32, wq, wk, wv, wo, w1, w2, w3)
+ *   - rms_final[dim] f32, plus optional untied wcls[vocab_size, dim]
+ *
+ * Fallback chain: contiguous RAM preload -> per-tensor RAM -> flash stream.
+ */
 static int load_model(const char *path, Model *m) {
     memset(m, 0, sizeof(*m));
     FILE *f = fopen(path, "rb");
@@ -755,6 +770,11 @@ static int alloc_run_state(RunState *s, const Q8Header *p) {
     return 1;
 }
 
+/*
+ * Clear the KV cache and reset kv_pos = 0 without touching the visual UI state,
+ * giving each new prompt the full seq_len (256-token) window while keeping
+ * scrollback bubbles and VAR drawers inspectable.
+ */
 static void reset_kv_cache(RunState *s, const Q8Header *p) {
     if (!s) {
         return;
@@ -778,6 +798,7 @@ static void reset_kv_cache(RunState *s, const Q8Header *p) {
  * Pure-Integer Q8_0 MatMul & Quantization Kernels
  * ========================================================================= */
 
+/* Decode IEEE-754 binary16 (FP16) into IEEE-754 binary32 (float). */
 static float fp16_to_f32(uint16_t h) {
     uint32_t sign = ((uint32_t)(h >> 15)) << 31;
     uint32_t exp = (uint32_t)((h >> 10) & 0x1Fu);
@@ -807,6 +828,11 @@ static float fp16_to_f32(uint16_t h) {
     return res;
 }
 
+/*
+ * Convert positive/signed IEEE-754 binary16 directly into fixed-point Q8.24
+ * (1.0f == 1 << 24) using pure integer shifts, avoiding soft-float emulation
+ * inside matmul_q4's inner block-scale loop on ARM926EJ-S.
+ */
 static inline int32_t fp16_to_q24(uint16_t h) {
     uint32_t mag = (uint32_t)(h & 0x7FFFu);
     if (mag == 0u) {
@@ -1180,6 +1206,13 @@ static inline int32_t dot32_1row_q4(const uint8_t *qs, const int8_t **xb_p,
 #endif
 }
 
+/*
+ * Matrix-vector product for NSQ4 (Q4_0) weights: out[d] = W_q4[d, n] * x_q8[n].
+ * Uses 2-row tiling over unsigned nibbles u in [0..15] with precomputed
+ * x_sum8 = 8 * sum(x_q8[0..31]) to remove the -8 zero-point offset in one
+ * accumulator seed, then multiplies block scales in Q8.24 * Q16.16 >> 16
+ * and converts to float once per output row.
+ */
 __attribute__((noinline))
 static void matmul_q4(float * __restrict out,
                       const Q8Vec * __restrict x,
@@ -1298,6 +1331,7 @@ static void quantize_kv_vec(const float *src, int8_t *dst, float *scale_out, int
     }
 }
 
+/* Run a single-token transformer forward pass at KV position `pos`, returning logits[vocab_size]. */
 static float *forward(Model *m, RunState *s, int token, int pos) {
     Q8Header *p = &m->cfg;
     int dim = p->dim;
@@ -1849,6 +1883,11 @@ static double parse_expr(MathParser *mp) {
     return left;
 }
 
+/*
+ * Evaluate an ASCII arithmetic expression (+, -, *, /, ^, unary +/-, parentheses).
+ * Sets `*err` to 0 on success, 1 on syntax/depth error, 2 on division by zero,
+ * or 3 on non-finite overflow.
+ */
 static double eval_math_expr(const char *expr, int *err) {
     MathParser mp;
     mp.p = expr;
@@ -2170,6 +2209,14 @@ static int handle_in_calc_piece(Model *m, RunState *s, const Tokenizer *tok,
     return 1;
 }
 
+/*
+ * Execute one full prompt-to-answer inference turn with per-turn KV cache reset:
+ *   1. Resets RunState.kv_pos = 0 and clears KV buffers for a full 256-token window.
+ *   2. Appends user and streaming AI bubbles to UIState without clearing scrollback.
+ *   3. Runs prefill + greedy argmax decoding, intercepting <calc>...</calc> spans,
+ *      re-injecting `" = <res></calc>"` into the KV cache, and guarding against
+ *      nested-<calc> loops or ESC user aborts.
+ */
 static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                            UIState *ui, const char *display_user, const char *prompt) {
     reset_kv_cache(s, &m->cfg);

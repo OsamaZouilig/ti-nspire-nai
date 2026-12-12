@@ -49,6 +49,7 @@ def get_wsd_lr_and_core_ratio(
     peak_lr: float,
     min_lr: float,
 ) -> Tuple[float, float]:
+    """Return (learning_rate, train_core_sampling_ratio) for the current WSD phase (15% -> 50% in cooldown)."""
     if step < warmup_steps:
         lr = peak_lr * float(step + 1) / float(max(1, warmup_steps))
         return lr, 0.15
@@ -61,6 +62,7 @@ def get_wsd_lr_and_core_ratio(
 
 
 def open_splits(path: str, val_tokens: int) -> Tuple[np.memmap, np.memmap]:
+    """Memory-map a uint16 token binary and reserve the last `val_tokens` for validation."""
     mm = np.memmap(path, dtype=np.uint16, mode="r")
     n = len(mm)
     if n <= val_tokens + SEQ_LEN + 2:
@@ -78,6 +80,7 @@ def sample_mixed_batch(
     seq_len: int,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sample a random contiguous-window batch mixing core textbooks and general STEM pool."""
     n_core = int(round(batch_size * core_ratio))
     n_pool = batch_size - n_core
     win = seq_len + 1
@@ -110,6 +113,7 @@ def sample_single_source_batch(
     seq_len: int,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sample a validation batch of `(seq_len + 1)` windows from a single token memmap."""
     win = seq_len + 1
     starts = rng.integers(0, len(arr) - win, size=batch_size, dtype=np.int64)
     buf = np.empty((batch_size, win), dtype=np.int64)
@@ -131,6 +135,7 @@ def evaluate(
     n_batches: int,
     device: torch.device,
 ) -> Tuple[float, float, float]:
+    """Compute fixed-seed BF16 validation losses across core and pool holdouts."""
     eval_model.eval()
     rng_c = np.random.default_rng(1001)
     rng_p = np.random.default_rng(2002)
@@ -164,6 +169,7 @@ def save_checkpoint(
     val_avg: float,
     best_val: float,
 ) -> None:
+    """Atomically save model weights, optimizer state, config, and validation metrics."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp_path = f"{path}.tmp"
     torch.save(
@@ -263,6 +269,7 @@ def load_data_or_synthetic(
 
 
 def main() -> None:
+    """Run 3.50B-token WSD pretraining with Z-loss regularization and rolling checkpoints."""
     args = parse_args()
 
     data_dir = args.data_dir or os.path.expanduser(f"~/nspire-llm/data/tokenized_{args.lang}")

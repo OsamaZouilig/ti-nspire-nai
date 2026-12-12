@@ -74,6 +74,7 @@ def quantize_f32_to_q4(weights: np.ndarray, group_size: int = Q4_GROUP_SIZE) -> 
 
 
 def dequantize_q4_bytes(raw: bytes, n_elems: int, group_size: int = Q4_GROUP_SIZE) -> np.ndarray:
+    """Unpack NSQ4 18-byte blocks back into float32 weights for error and parity verification."""
     n_blocks = n_elems // group_size
     rec_dtype = np.dtype([("d", "<u2"), ("qs", "u1", 16)])
     arr = np.frombuffer(raw, dtype=rec_dtype, count=n_blocks)
@@ -117,6 +118,7 @@ def export_state_dict_to_q4(
     cfg: Mapping[str, object],
     out_path: str,
 ) -> int:
+    """Serialize a PyTorch state_dict into NSQ4 format and assert calculator RAM < 21.5 MiB."""
     sd = _strip_compile_prefix(raw_state_dict)
 
     dim = int(cfg["dim"])
@@ -183,6 +185,7 @@ def export_state_dict_to_q4(
 
 
 def verify_q4_binary(bin_path: str, ref_sd: Dict[str, np.ndarray], total_ram: int) -> None:
+    """Validate NSQ4 header fields, exact file size, and sample tensor quantization RMSE."""
     with open(bin_path, "rb") as f:
         hdr = struct.unpack("<11i", f.read(44))
         magic, ver, dim, hidden_dim, n_layers, n_heads, _, vocab_size, seq_len, shared, grp = hdr
@@ -226,6 +229,7 @@ def build_byte_level_u2b() -> Dict[str, int]:
 
 
 def export_byte_level_tokenizer(tok_json_path: str, out_bin_path: str) -> None:
+    """Export HuggingFace ByteLevel BPE JSON to tokenizer.bin.tns and verify C/Python BPE parity."""
     with open(tok_json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
@@ -355,6 +359,7 @@ def dequantize_model_from_q4_file(bin_path: str) -> LlamaModel:
 
 
 def run_dummy_test(out_dir: str) -> None:
+    """Export a synthetic v2.0 NSQ4 checkpoint plus ref_logits.bin for host C forward parity."""
     os.makedirs(out_dir, exist_ok=True)
     torch.manual_seed(2026)
     cfg = build_v2_config(max_seq_len=256)
@@ -383,6 +388,7 @@ def package_zip(
     nspire_llm_tns: str,
     bench_tns: Optional[str],
 ) -> None:
+    """Bundle nspire_llm.tns, bench.tns, model_q4.bin.tns, and tokenizer.bin.tns into a release zip."""
     os.makedirs(os.path.dirname(os.path.abspath(zip_path)), exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.write(nspire_llm_tns, "nspire_llm.tns")

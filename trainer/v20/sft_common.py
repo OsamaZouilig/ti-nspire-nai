@@ -38,6 +38,7 @@ def build_sft_examples(
     num_examples: int,
     seed: int,
 ) -> List[Tuple[List[int], List[int]]]:
+    """Generate strict-ASCII SFT pairs with `<calc>` validation and `-100` prompt loss masking."""
     rng = random.Random(seed)
     weighted: List[Tuple[Callable[[random.Random], Tuple[str, str]], bool]] = []
     for weight, fn, req_calc in pool:
@@ -84,6 +85,7 @@ def build_sft_examples(
 
 
 def load_core_replay_memmap(core_bin_path: Optional[str]) -> Optional[np.memmap]:
+    """Open Stage-1 `train_core.bin` for 15% textbook replay to curb SFT over-refusal."""
     if not core_bin_path or not os.path.isfile(core_bin_path):
         print(f"[Replay] Core replay binary not found ({core_bin_path}); using pure SFT batches.", flush=True)
         return None
@@ -102,6 +104,7 @@ def make_mixed_sft_batch(
     pad_id: int,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Collate SFT examples mixed with optional Stage-1 replay sequences into aligned `(x, y)` tensors."""
     n_sft = len(sft_indices)
     n_replay = int(round(n_sft * REPLAY_FRAC / (1.0 - REPLAY_FRAC))) if core_mm is not None else 0
     if n_replay > n_sft // 2:
@@ -146,6 +149,7 @@ def eval_sft_val(
     pad_id: int,
     device: torch.device,
 ) -> float:
+    """Evaluate average assistant cross-entropy loss across holdout SFT batches."""
     model.eval()
     rng = np.random.default_rng(99)
     losses = []
@@ -178,6 +182,7 @@ def run_sft_training(
     seed: int = 777,
     smoke_test: bool = False,
 ) -> None:
+    """Fine-tune WSD base checkpoint with Q4_0 STE-QAT, 15% replay, and val-loss early stopping."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type != "cuda":
         raise RuntimeError("CUDA GPU required for Stage 2 SFT")

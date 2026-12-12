@@ -25,6 +25,8 @@ Q4_BLOCK_BYTES = 18  # 2-byte fp16 scale + 16 packed nibble bytes (32 x 4-bit)
 
 @dataclass
 class LlamaV2Config:
+    """Hyperparameters defining the 35.93M nAI v2.0 transformer architecture."""
+
     dim: int = 512
     hidden_dim: int = 1408
     n_layers: int = 12
@@ -38,6 +40,7 @@ class LlamaV2Config:
 
 
 def build_v2_config(max_seq_len: int = 256) -> LlamaV2Config:
+    """Return the verified 35.93M-parameter v2.0 configuration (GQA 4:1, V=4096)."""
     return LlamaV2Config(
         dim=512,
         hidden_dim=1408,
@@ -53,6 +56,7 @@ def build_v2_config(max_seq_len: int = 256) -> LlamaV2Config:
 
 
 def expected_q4_file_size(cfg: Mapping[str, int]) -> int:
+    """Compute exact byte size of an exported NSQ4 binary checkpoint."""
     dim = int(cfg["dim"])
     hidden_dim = int(cfg["hidden_dim"])
     n_layers = int(cfg["n_layers"])
@@ -85,6 +89,7 @@ def expected_q4_file_size(cfg: Mapping[str, int]) -> int:
 
 
 def expected_runstate_ram_bytes(cfg: Mapping[str, int]) -> int:
+    """Estimate RunState dynamic buffer footprint (activations + INT8 KV cache + RoPE) in bytes."""
     dim = int(cfg["dim"])
     hidden_dim = int(cfg["hidden_dim"])
     n_layers = int(cfg["n_layers"])
@@ -112,10 +117,13 @@ def expected_runstate_ram_bytes(cfg: Mapping[str, int]) -> int:
 
 
 def expected_total_ram_bytes(cfg: Mapping[str, int], tok_bytes: int = 60_000, ui_bytes: int = 200_000) -> int:
+    """Estimate total CX II heap usage (NSQ4 weights + RunState + tokenizer + RGB565 UI)."""
     return expected_q4_file_size(cfg) + expected_runstate_ram_bytes(cfg) + tok_bytes + ui_bytes
 
 
 class RMSNorm(nn.Module):
+    """Root Mean Square Layer Normalization computed in float32 for numerical stability."""
+
     def __init__(self, dim: int, eps: float = 1e-5) -> None:
         super().__init__()
         self.eps = eps
@@ -130,6 +138,7 @@ class RMSNorm(nn.Module):
 def precompute_rope(
     head_dim: int, max_seq_len: int, theta: float = 10000.0
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Precompute cosine and sine tables matching nspire-llm/main.c RoPE layout."""
     half = head_dim // 2
     idx = torch.arange(0, half, dtype=torch.float32)
     freqs = 1.0 / (theta ** ((2.0 * idx) / float(head_dim)))
@@ -144,6 +153,7 @@ def apply_rope(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Apply interleaved-pair Rotary Position Embeddings to query and key tensors."""
     cos_b = cos.unsqueeze(0).unsqueeze(2).to(xq.dtype)
     sin_b = sin.unsqueeze(0).unsqueeze(2).to(xq.dtype)
 
@@ -171,6 +181,8 @@ def fake_quant_q4_ste(w: torch.Tensor, group_size: int = Q4_GROUP_SIZE) -> torch
 
 
 class Attention(nn.Module):
+    """Grouped-Query Self-Attention with optional Q4_0 STE quantization-aware forward."""
+
     def __init__(self, cfg: LlamaV2Config) -> None:
         super().__init__()
         if cfg.dim % cfg.n_heads != 0:
@@ -219,6 +231,8 @@ class Attention(nn.Module):
 
 
 class FeedForward(nn.Module):
+    """SwiGLU MLP block with optional Q4_0 STE quantization-aware linear layers."""
+
     def __init__(self, cfg: LlamaV2Config) -> None:
         super().__init__()
         self.q4_qat = False
@@ -236,6 +250,8 @@ class FeedForward(nn.Module):
 
 
 class TransformerBlock(nn.Module):
+    """Pre-norm residual transformer decoder layer (Attention + SwiGLU FFN)."""
+
     def __init__(self, cfg: LlamaV2Config) -> None:
         super().__init__()
         self.rms_att = RMSNorm(cfg.dim, eps=cfg.norm_eps)
@@ -252,6 +268,8 @@ class TransformerBlock(nn.Module):
 
 
 class LlamaModel(nn.Module):
+    """Llama-2 style decoder model with tied embeddings and optional Q4_0 STE QAT."""
+
     def __init__(self, cfg: LlamaV2Config) -> None:
         super().__init__()
         self.cfg = cfg
@@ -283,6 +301,7 @@ class LlamaModel(nn.Module):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def set_q4_qat(self, enabled: bool) -> None:
+        """Enable or disable Q4_0 Straight-Through Estimator simulation across all weights."""
         self.q4_qat = enabled
         for layer in self.layers:
             layer.attn.q4_qat = enabled
@@ -291,6 +310,7 @@ class LlamaModel(nn.Module):
     def forward(
         self, idx: torch.Tensor, targets: Optional[torch.Tensor] = None
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Run forward pass and optionally compute cross-entropy loss (ignoring -100)."""
         _, seq_len = idx.shape
         if seq_len > self.cfg.max_seq_len:
             raise ValueError(
@@ -322,4 +342,5 @@ class LlamaModel(nn.Module):
         return logits, loss
 
     def count_parameters(self) -> int:
+        """Return total trainable scalar parameter count (reflecting weight tying)."""
         return sum(p.numel() for p in self.parameters())

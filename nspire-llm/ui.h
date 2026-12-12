@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* =========================================================================
- * nAI v1.3 — Native TI-Nspire 320x240 RGB565 Framebuffer UI Specification
+ * nAI v2.1 — Native TI-Nspire 320x240 RGB565 Framebuffer UI Specification
  * ========================================================================= */
 
 #define LCD_W            320
@@ -60,11 +60,13 @@
 #define UI_CALC_MARKER_BASE    0x01
 #define UI_CALC_PENDING_MARKER 0x05
 
+/* Complete framebuffer, scrollable chat history, modal menu, and input state. */
 typedef struct {
     char expr[UI_CALC_EXPR_CAP];
     char result[UI_CALC_RES_CAP];
 } UICalcEntry;
 
+/* Complete framebuffer, scrollable chat history, modal menu, and input state. */
 typedef struct {
     int         is_ai;
     char        text[UI_MSG_MAX_TEXT];
@@ -74,6 +76,7 @@ typedef struct {
     int         calc_pending;
 } UIMsg;
 
+/* High-level user actions returned by ui_poll_input() and menu selection. */
 typedef enum {
     UI_ACT_NONE = 0,
     UI_ACT_SUBMIT = 1,
@@ -83,6 +86,7 @@ typedef enum {
     UI_ACT_QUIT = 5
 } UIAction;
 
+/* Complete framebuffer, scrollable chat history, modal menu, and input state. */
 typedef struct {
     uint16_t fb[LCD_W * LCD_H];
     UIMsg    msgs[UI_MAX_MSGS];
@@ -107,28 +111,41 @@ typedef struct {
     uint32_t frame_count;
 } UIState;
 
-/* Lifecycle & Splash */
+/* Initialize RGB565 framebuffer state and switch LCD hardware via libndls. */
 int  ui_init(UIState *ui);
+/* Restore TI-Nspire OS LCD mode before exiting. */
 void ui_shutdown(UIState *ui);
+/* Render a full-screen centered loading or error splash card immediately. */
 void ui_draw_splash(UIState *ui, const char *title,
                     const char *line1, const char *line2, const char *line3);
 
-/* State Updates */
+/* Set top-bar language/model tier badge (e.g., "EN 37M") and menu language flag. */
 void ui_set_lang(UIState *ui, const char *badge, int is_fr);
+/* Update right-aligned top-bar status readout (e.g., "RAM 19.3M" or "1.60 tok/s"). */
 void ui_set_status(UIState *ui, const char *status);
+/* Clear all chat bubbles and reset scroll offset to top. */
 void ui_clear_msgs(UIState *ui);
+/* Append a new user (is_ai=0) or assistant (is_ai=1) bubble, evicting oldest if full. */
 int  ui_add_msg(UIState *ui, int is_ai, const char *text);
+/* Append printable ASCII text onto message `idx`. */
 void ui_msg_append_text(UIState *ui, int idx, const char *piece);
+/* Show or hide the in-progress "[ ... ]" inline calculation pill on message `idx`. */
 void ui_msg_set_calc_pending(UIState *ui, int idx, int pending);
+/* Bind a resolved C calculation pill `[ result > ]` + drawer entry to message `idx`. */
 void ui_msg_add_calc(UIState *ui, int idx, const char *expr, const char *result);
 
+/* Insert `text` at current input cursor; place cursor at `cursor_offset` (or end if < 0). */
 void     ui_insert_text(UIState *ui, const char *text, int cursor_offset);
+/* Apply STEM quick-insert menu item `idx` to input buffer or output action. */
 void     ui_select_menu_item(UIState *ui, int idx, UIAction *out_act);
 
-/* Framebuffer Render & Keypad Input */
+/* Compose chat bubbles, header, input bar, and optional menu overlay, then blit LCD. */
 void     ui_render(UIState *ui);
+/* Poll keypad once (~15 ms frame tick), edit input buffer, and return edge-triggered UIAction. */
 UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap);
+/* Non-blocking check during generation: returns 1 on ESC abort, handles VAR/scroll. */
 int      ui_check_gen_keys(UIState *ui);
+/* Block until keypad is released, pressed once, and released again. */
 void     ui_wait_any_key(void);
 
 #endif /* NSPIRE_LLM_UI_H */

@@ -7,7 +7,7 @@ Directly addresses all 7 failure modes from the v1.2 42-prompt OOD audit:
   2. Multi-step 2-step chained derivations (series R -> I -> P; V,R,t -> P -> E; F,m -> a -> d)
   3. Expanded physics constants, trigonometry, pH, Snell's law, LC resonance, binary->dec
   4. Chain-rule derivatives and exact definite integrals
-  5. 15% Stage-1 textbook replay + 1-epoch early stop around val_loss ~ 0.14
+  5. 15% Stage-1 textbook replay + Q4_0 STE-QAT + early-stop floor (step >= 800)
   6. Singularity & domain guardrails (R=0 short circuit, sqrt(-n), complex quadratic roots)
   7. Clean polite refusals strictly for non-STEM topics
 """
@@ -385,6 +385,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Parse CLI arguments and launch English Stage 2 Q4_0 STE-QAT SFT training."""
     args = parse_args()
     run_sft_training(
         lang="en",
