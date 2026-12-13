@@ -1,14 +1,14 @@
 /*
- * nAI v2.2 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
+ * nAI v2.1 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
  *
  * Architecture & Hardware Target:
  *   - Runs natively offline on TI-Nspire CX / CX II CAS (32-bit ARM926EJ-S,
  *     no hardware FPU, ~22–24 MB max contiguous malloc(), 32,768 Hz crystal timer).
  *   - Supports 4-bit Q4_0 ("NSQ4" v1: 18 B per 32-weight block = fp16 scale +
- *     16 packed nibbles) for ~35.93M-param v2.0/v2.2 models, plus full
+ *     16 packed nibbles) for ~35.93M-param v2.0/v2.1 models, plus full
  *     backwards compatibility with 8-bit Q8_0 ("NSQ8" v1) v1.2 models.
  *
- * v2.2 Speed Optimizations:
+ * v2.1 Speed Optimizations:
  *   1. 32-byte ARM926EJ-S cache-line alignment across all weight tensors,
  *      activations, quantized scratch vectors, KV caches, and RoPE tables, plus
  *      precomputed inv_sqrt_head and inv_dim constants at startup.
@@ -1210,7 +1210,7 @@ static void matmul_q8(float * __restrict out,
 }
 
 /*
- * Zero-spill ARMv5TE DSP Q4_0 signed nibble dot-product kernels (v2.2).
+ * Zero-spill ARMv5TE DSP Q4_0 signed nibble dot-product kernels (v2.1).
  * Computes sum((u_i - 8) * x_i) = sum(u_i * x_i) - 8 * sum(x_i) seeded with
  * acc = -x_sum8. Processes 4 weights per loop iteration using 16-bit halfword
  * nibble loads (ldrh) + 32-bit packed INT16 activation loads (ldr) and
@@ -3058,7 +3058,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
     char l1[64], l2[64];
     snprintf(l1, sizeof(l1), "Loading [%s] model...", lang_code(lang));
     snprintf(l2, sizeof(l2), "Arch: %s %s", BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
-    ui_draw_splash(ui, "v2.2 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
+    ui_draw_splash(ui, "v2.1 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
 
     if (!load_model(mpath, m)) {
         ui_draw_splash(ui, "ERROR", "Failed to load model binary", mpath, "Press any key to exit");
@@ -3070,7 +3070,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
              (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
              m->is_q4 ? "Q4_0" : "Q8_0");
     snprintf(l2, sizeof(l2), "Mode: %s", load_mode_name(m->load_mode));
-    ui_draw_splash(ui, "v2.2 RGB565", l1, l2, "Loading BPE tokenizer...");
+    ui_draw_splash(ui, "v2.1 RGB565", l1, l2, "Loading BPE tokenizer...");
 
     if (!load_tokenizer(tpath, tok, m->cfg.vocab_size)) {
         ui_draw_splash(ui, "ERROR", "Failed to load tokenizer.bin.tns", tpath, "Press any key to exit");
@@ -3131,7 +3131,7 @@ static void add_welcome_msg(UIState *ui, const Model *m, const Tokenizer *tok, L
              lang_code(lang), m->is_q4 ? "Q4_0" : "Q8_0",
              (long)m->cfg.dim, (long)m->cfg.n_layers,
              load_mode_name(m->load_mode),
-             tok->is_chat_v12 ? (m->is_q4 ? "v2.2" : "v1.2") : "legacy");
+             tok->is_chat_v12 ? (m->is_q4 ? "v2.1" : "v1.2") : "legacy");
     ui_add_msg(ui, 1, msg);
 }
 
@@ -3180,7 +3180,7 @@ int main(void) {
     }
 
     if (!detect_startup_language(&active_lang)) {
-        ui_draw_splash(&g_ui, "v2.2 ERROR",
+        ui_draw_splash(&g_ui, "v2.1 ERROR",
                        "No model pack found under",
                        "/documents/nspire-llm/ (or en/, fr/)",
                        "Press any key to exit");

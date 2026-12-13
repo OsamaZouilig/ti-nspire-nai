@@ -1,6 +1,6 @@
 """
 Shared OOD-hardened Stage 2 SFT dataset builder, Stage-1 replay mixer, and
-Q4_0 STE-QAT trainer loop for nAI v2.2 (EN and FR).
+Q4_0 STE-QAT trainer loop for nAI v2.1 (EN and FR).
 """
 
 from __future__ import annotations
@@ -317,7 +317,7 @@ def run_sft_training(
     elif smoke_test:
         cfg = build_v2_config(max_seq_len=MAX_SEQ_LEN)
         model = LlamaModel(cfg).to(device)
-        print(f"[Smoke] {init_ckpt} not present; using fresh v2.2 ({model.count_parameters():,} params) on CUDA.", flush=True)
+        print(f"[Smoke] {init_ckpt} not present; using fresh v2.1 ({model.count_parameters():,} params) on CUDA.", flush=True)
     else:
         raise FileNotFoundError(f"Base checkpoint not found: {init_ckpt}")
 
@@ -352,7 +352,7 @@ def run_sft_training(
     best_state = None
 
     print(
-        f"[Train] {lang.upper()} v2.2 SFT | opt_steps={total_steps:,}, batch={batch_size}x{accum}={batch_size*accum} | "
+        f"[Train] {lang.upper()} v2.1 SFT | opt_steps={total_steps:,}, batch={batch_size}x{accum}={batch_size*accum} | "
         f"lr={peak_lr:.1e}->{min_lr:.1e} | replay={int(REPLAY_FRAC*100)}%",
         flush=True,
     )
@@ -430,4 +430,4 @@ def run_sft_training(
         tmp_ckpt,
     )
     os.replace(tmp_ckpt, out_ckpt)
-    print(f"[DONE] Saved v2.2 SFT checkpoint -> {out_ckpt}", flush=True)
+    print(f"[DONE] Saved v2.1 SFT checkpoint -> {out_ckpt}", flush=True)

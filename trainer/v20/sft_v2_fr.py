@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nAI v2.2 French Stage 2 Q4_0 STE-QAT SFT (280,000 pairs + 20% Stage-1 replay).
+nAI v2.1 French Stage 2 Q4_0 STE-QAT SFT (280,000 pairs + 20% Stage-1 replay).
 
 Upgrades v2.0 FR with:
   1. Autonomous <cas>...</cas> symbolic tool calling (diff, integrate, solve,
@@ -530,11 +530,11 @@ PROBE_PROMPTS_FR = [
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="nAI v2.2 French Stage 2 Q4_0 STE-QAT SFT")
+    p = argparse.ArgumentParser(description="nAI v2.1 French Stage 2 Q4_0 STE-QAT SFT")
     p.add_argument("--init-ckpt", type=str, default=os.path.expanduser("~/nspire-llm/checkpoints_v2_fr/sft_v2_fr_final.pt"))
     p.add_argument("--tokenizer", type=str, default=os.path.expanduser("~/nspire-llm/data/tokenized_fr/tokenizer.json"))
     p.add_argument("--core-bin", type=str, default=os.path.expanduser("~/nspire-llm/data/tokenized_fr/train_core.bin"))
-    p.add_argument("--out-ckpt", type=str, default=os.path.expanduser("~/nspire-llm/checkpoints_v2_fr/sft_v22_fr_final.pt"))
+    p.add_argument("--out-ckpt", type=str, default=os.path.expanduser("~/nspire-llm/checkpoints_v2_fr/sft_v21_fr_final.pt"))
     p.add_argument("--num-examples", type=int, default=280_000)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--grad-accum", type=int, default=2)
@@ -548,7 +548,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    """Parse CLI arguments and launch French v2.2 Q4_0 STE-QAT SFT training."""
+    """Parse CLI arguments and launch French v2.1 Q4_0 STE-QAT SFT training."""
     args = parse_args()
     run_sft_training(
         lang="fr",

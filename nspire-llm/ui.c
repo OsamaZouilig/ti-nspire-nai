@@ -434,7 +434,7 @@ void ui_draw_splash(UIState *ui, const char *title,
     draw_round_rect(ui->fb, 32, 60, 48, 16, 2,
                     COL_BADGE_BG, COL_USER_BORDER, 0, LCD_H);
     draw_text(ui->fb, 47, 65, "nAI", COL_BADGE_TEXT, 0, LCD_H);
-    draw_text(ui->fb, 88, 65, title ? title : "v2.2", COL_HEADER_TEXT, 0, LCD_H);
+    draw_text(ui->fb, 88, 65, title ? title : "v2.1", COL_HEADER_TEXT, 0, LCD_H);
     fill_rect(ui->fb, 32, 82, 256, 1, COL_HEADER_BORDER, 0, LCD_H);
 
     if (line1) draw_text(ui->fb, 32, 96, line1, COL_AI_TEXT, 0, LCD_H);
@@ -1347,7 +1347,7 @@ static void render_header(UIState *ui) {
     fill_rect(ui->fb, 0, 0, LCD_W, HEADER_H - 1, COL_HEADER_BG, 0, HEADER_H);
     fill_rect(ui->fb, 0, HEADER_H - 1, LCD_W, 1, COL_HEADER_BORDER, 0, HEADER_H);
 
-    draw_text(ui->fb, 6, 6, "nAI v2.2", COL_HEADER_TEXT, 0, HEADER_H);
+    draw_text(ui->fb, 6, 6, "nAI v2.1", COL_HEADER_TEXT, 0, HEADER_H);
 
     int badge_w = (int)strlen(ui->lang_badge) * FONT_CELL_W + 8;
     if (badge_w < 20) badge_w = 20;
