@@ -10,69 +10,72 @@ There is no Wi-Fi, no ESP32 serial bridge, and no cloud connection involved. Eve
 
 How It Works
 
-In `v2.0`, a **35.93M-parameter** Llama-style language model (`dim=512`, `hidden_dim=1408`, `12` layers, `8` attention heads, `2` KV heads with 4:1 GQA, `V=4096` Byte-Level BPE tokenizer, `seq=256`, tied embeddings) is quantized to **`Q4_0` 4-bit (`NSQ4`, `19.31 MiB`)** using **Straight-Through Estimator Quantization-Aware SFT (STE-QAT)** so nearly 2x the model capacity of `v1.2` (`18.42M` `Q8_0`) fits comfortably inside the calculator's RAM.
+In `v2.2`, a **35.93M-parameter** Llama-style language model (`dim=512`, `hidden_dim=1408`, `12` layers, `8` attention heads, `2` KV heads with 4:1 GQA, `V=4096` Byte-Level BPE tokenizer, `seq=256`, tied embeddings) is quantized to **`Q4_0` 4-bit (`NSQ4`, `19.31 MiB`)** using **Straight-Through Estimator Quantization-Aware SFT (STE-QAT)** so nearly 2x the model capacity of `v1.2` (`18.42M` `Q8_0`) fits comfortably inside the calculator's RAM.
 
-Each language model goes through **3.50B tokens of Warmup-Stable-Decay (WSD) STEM pretraining** (OpenStax, AutoMathText, and university STEM notes for English; 7.15B-token ASCII-normalized Wikipedia STEM, HAL, and doctoral theses corpus for French) followed by **OOD-hardened Stage 2 STE-QAT SFT** (`100,000` pairs + `15%` Stage-1 textbook replay) for single- and multi-step STEM derivations, deterministic SI unit conversions, and `<calc>...</calc>` tool-calling inside a native **320x240 RGB565 rounded-bubble UI**:
+Each language model goes through **3.50B tokens of Warmup-Stable-Decay (WSD) STEM pretraining** (OpenStax, AutoMathText, and university STEM notes for English; 7.15B-token ASCII-normalized Wikipedia STEM, HAL, and doctoral theses corpus for French) followed by **`v2.2` Stage 2 `Q4_0` STE-QAT SFT** (**`280,000` STEM pairs + `20%` Stage-1 textbook replay**, `<= 220` tokens/pair) for autonomous **neuro-symbolic `<cas>` & `<plot>` tool calling**, `$g = 9.81\text{ m/s}^2$` mechanics, casual shorthand tolerance, SI unit conversions, and `<calc>...</calc>` evaluation inside a native **320x240 RGB565 rounded-bubble UI**:
 
-1. Pick the Formula & Convert Units: You ask a STEM question (for example: `R = ? if V = 9 V, I = 30 mA`). The model converts to base units (`Convert 30 mA = 30 / 1000 A.`), writes the equation inside `<calc>...</calc>` tags (`By Ohm's law, R = V / I = <calc>9 / (30 / 1000)</calc> ohm.`), and chains multi-step formulas when needed.
-2. Calculate Natively: As soon as the C runtime sees `<calc>`, it pauses token generation, solves the arithmetic expression directly on the calculator's CPU, and renders an interactive inline pill (`[ 300 > ]`) inside the chat bubble—press `VAR` at any time to toggle the inset derivation drawer (`C: 9 / (30 / 1000) = 300`).
-3. Keep Talking: The exact numerical result (`= 300</calc>`) is re-tokenized and fed back through the model's KV cache so it finishes the answer cleanly (`ohm.`).
+1. Pick the Formula & Tool Tag: You ask a STEM question—whether exact numeric (`R = ? if V = 9 V, I = 30 mA`, `free fall distance in 3s (g = 9.81)`), symbolic CAS (`derivative of x^3 + 2x`, `integral of x^2 from 0 to 3`, `polar form of 2+2i`), or graphing (`plot sin(x)/x`). The model automatically selects `<calc>...</calc>`, `<cas>...</cas>`, or `<plot>...</plot>`.
+2. Evaluate & Render Natively: When the C runtime sees `<calc>` or `<cas>`, it pauses token generation, solves the arithmetic or symbolic CAS operation directly on the calculator's CPU, and renders an interactive inline pill (`[ 300 > ]` in orange or `[ 3*x^2 + 2 > ]` in cyan) inside the chat bubble—press `VAR` at any time to toggle the inset derivation drawer (`C:` / `CAS:`). `<plot>expr</plot>` renders an inline 150x76 RGB565 graph directly inside the bubble.
+3. Keep Talking: The exact tool result is fed back cleanly through the model's KV cache so it finishes multi-step answers cleanly (e.g., emitting both `abs(2+2i)` and `angle(2+2i)` for polar conversion).
 
-## `v2.1` Architecture, Quantization & Hardware Benchmarks
+## `v2.2` Architecture, Quantization, Speed & Hardware Benchmarks
 
-All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.1` targets **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) and remains source-compatible with original **TI-Nspire CX / CX CAS** (`CX2=0`). It uses the trained `v2.0` `35.93M` `Q4_0` models directly with an upgraded C runtime (zero model retraining needed).
+All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.2` targets **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) and remains source-compatible with original **TI-Nspire CX / CX CAS** (`CX2=0`). It upgrades both the **`35.93M` `Q4_0` STE-QAT EN & FR models** (280K pairs + autonomous `<cas>`/`<plot>`) and the **ARM926EJ-S C inference engine** for faster on-device generation.
 
 | Calculator Model | CPU Clock | Max Contiguous `malloc()` | Raw `INT8` MatMul (`512x512`) | Est. 15M LLM / Measured Speed |
 | --- | --- | --- | --- | --- |
 | **TI-Nspire CX CAS** *(Nover 3 overclocked)* | ~220–240 MHz *(stock 132 MHz)* | ~24 MB | **20.59 MMAC/s** *(baseline)* | **~0.93–1.66 tok/s** *(`v1.0`)* |
 | **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(stock)* | **22 MB** (`23,068,672` B, `errs=0`, checksum `0x338578C4`) | **48.14 MMAC/s** *(262,144,000 MACs in 5,445 ms, 178,433 ticks @ 32,768 Hz, `CX2=1` `SMLABB` — up from 35.54 MMAC/s / 7,375 ms)* | **1.60 tok/s** *(est. 15M-param @ ~30M MACs/tok; `v1.0` baseline 1.10 tok/s)* |
 
-> **Notes (`v2.1` Runtime, Model & Training Specs):**
-> - **Architecture:** `35.93M` parameters (`35,926,528`; `dim=512`, `hidden_dim=1408`, `12` layers, `8` attention heads, `2` KV heads with 4:1 GQA, `V=4096` Byte-Level BPE tokenizer, `seq=256`, tied embeddings) — nearly 2x the parameters of `v1.2` (`18.42M`) in slightly less RAM.
+> **Notes (`v2.2` Runtime, Speed Optimizations, Model & Training Specs):**
+> - **Architecture:** `35.93M` parameters (`35,926,528`; `dim=512`, `hidden_dim=1408`, `12` layers, `8` attention heads, `2` KV heads with 4:1 GQA, `V=4096` Byte-Level BPE tokenizer, `seq=256`, tied embeddings).
 > - **Quantization & Footprint (`NSQ4` / `Q4_0`):** `18` B per `32`-weight block (`uint16_t` FP16 scale + `16` packed nibble bytes = `0.5625` B/weight). `model_q4.bin.tns` is **`19.31 MiB`** (`20,252,716` B) + `50–53 KB` `tokenizer.bin.tns` (`54,236` B EN / `51,296` B FR), for a total estimated CX II RAM footprint of **`~20.44 MiB`** (`< 22 MiB` heap ceiling). Preloads into a single contiguous RAM block (`[RAM preload]`) with per-tensor RAM and flash-streaming fallbacks, and stays backwards-compatible with `v1.2` `NSQ8` (`model_q8.bin.tns`).
-> - **`v2.1` C Engine & Native UI (`nspire-llm/main.c`, `cas_bridge.c`, `ui.c`, `ui.h`):** `249,976` B `nspire_llm.tns` featuring zero-spill pipelined ARMv5TE `SMLABB` 2-row tiled `Q4_0` and `Q8_0` dot-product kernels (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **per-turn KV cache reset** (`kv_pos = 0` at every new prompt so each question gets the full `256`-token context window while keeping visual chat scrollback intact), **`<cas>` Symbolic CAS Bridge** (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex arithmetic, plus TI-OS `math.evalStr` when hosted in Lua), **Inline `<plot>` 150×76 RGB565 curve renderer** with asymptote clamping, **26 custom 5×7 TI-Nspire math & French glyphs** (`√ π Ω ° θ × ÷ ± ≤ ≥ ≠ ∞ ² ³ · → é è ê à â ç ù û î ô` with boundary-safe ASCII pretty-printing & normalization), **all 4 Scratchpad drop-down palettes** (`π`, `trig`, `Ctrl+=`, `Book/Flag/Ctrl+×`) + direct `Ctrl` combos (`Ctrl+x²`, `Ctrl+eˣ`, `Ctrl+10ˣ`, `Ctrl+÷`), **capacitive touchpad finger-sliding** (`touchpad_scan()` for smooth viewport scrolling & popup gliding), `DOC` key quick-clear, clean KV reset on `TAB` language switch, rounded-bubble chat UI, orange `<calc>` / cyan `<cas>` `[ result > ]` pills, `VAR` derivation drawer (`C:` & `CAS:`), `MENU` smart-cursor templates, instant `= <expr>` / `= cas <expr>` / `= plot <expr>` modes, nested-`<calc>` loop guard (`[loop stopped]`), live `tok/s` & `RAM 19.3M` status telemetry, and crisp `0xFFFF`-on-`0x1B7D` dynamic `EN 37M` / `FR 37M` (`NSQ4`) or `EN 18.4M` / `FR 18.4M` (`NSQ8`) header badges.
-> - **Training (`v2.0`):** `3.50B`-token WSD STEM pretraining (`53,400` steps on RunPod NVIDIA RTX PRO 6000 Blackwell; EN `val_core=1.7880`, `val_avg=1.8317`; FR `val_core=2.3407`, `val_avg=2.3386`) + Stage 2 `Q4_0` STE-QAT SFT (early stop at step `800`: EN `val_loss=0.0021`, FR `val_loss=0.0029`).
+> - **`v2.2` ARM926EJ-S Speed & Cache Optimizations (`nspire-llm/main.c`, `Makefile`):** `237,232` B `nspire_llm.tns` featuring:
+>   - **Zero-Spill Pre-Widened 16-Bit `SMLABB`/`SMLABT` Kernels:** Quantized input vectors (`Q8Vec`) pre-widen activations into 32-byte-aligned `int16_t` lanes (`q16`) so `dot32_2row_q4`, `dot32_1row_q4`, and `dot32_1row_2vec_q4` load packed nibbles + paired `int16_t` activations directly into ARM registers (`144` `smlabb`/`smlabt` + `37` `smlal` instructions, 0 stack spills).
+>   - **2-Token Batched Weight Reuse (`forward_batch2` / `matmul_q4_batch2`):** Reuses each quantized weight row across two tokens per pass during prompt prefill and speculative verification.
+>   - **32-Byte L1 Cache-Line Alignment & Precomputed Tables:** `aligned32_alloc` across `RunState`, KV caches, quantized scratchpad, RoPE cos/sin tables, and the contiguous weight payload, plus precomputed `inv_sqrt_head` / `inv_dim` reciprocals (zero `sinf`/`cosf`/`sqrtf` per token) compiled with `-O3 -mcpu=arm926ej-s -mtune=arm926ej-s -fomit-frame-pointer -funroll-loops` on `main.c` (`-Os` on UI/CAS).
+>   - **Static 16 KB STEM Suffix Speculative Decoder (`g_draft_tbl`):** Drafts common STEM suffixes (`Convert `, `<cas>diff(`, `<cas>integrate(`, `<cas>solve(`, `<plot>`, etc.) during greedy decoding and verifies in 2-token batches with bit-for-bit greedy equivalence.
+> - **TI-Nspire Native UI & Controls (`v2.1` + `v2.2` in `ui.c`, `ui.h`, `cas_bridge.c`):** Per-turn KV cache reset (`kv_pos = 0` at every new prompt so each question gets the full `256`-token context window while keeping visual chat scrollback intact), hybrid `<cas>` symbolic CAS bridge (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex arithmetic, plus TI-OS `math.evalStr` in Lua), inline `<plot>` 150x76 RGB565 graphing with asymptote clamping, 26 custom 5x7 TI-Nspire math & French glyphs (`√ π Ω ° θ × ÷ ± ≤ ≥ ≠ ∞ ² ³ · → é è ê à â ç ù û î ô` + ASCII normalization), all 4 Scratchpad drop-down palettes (`π`, `trig`, `Ctrl+=`, `Book/Flag/Ctrl+×`) + direct `Ctrl` combos (`Ctrl+x²`, `Ctrl+eˣ`, `Ctrl+10ˣ`, `Ctrl+÷`), capacitive touchpad finger-sliding (`touchpad_scan()`), `DOC` quick-clear, `TAB` language switch + KV reset, `VAR` `<calc>`/`<cas>` inspection drawer, nested-`<calc>` loop guard, live `tok/s` telemetry, and crisp `0xFFFF`-on-`0x1B7D` dynamic `EN 37M` / `FR 37M` (`NSQ4`) header badges.
+> - **Training (`v2.2`):** `3.50B`-token WSD STEM pretraining (`53,400` steps) + **`v2.2` Stage 2 `Q4_0` STE-QAT SFT** (`280,000` STEM pairs + `20%` Stage-1 replay, `<= 220` tokens/pair, `1,400` steps cosine LR `3e-4 -> 1e-5` on RTX 4070; EN `val_loss=0.0002`, FR `val_loss=0.0004`).
 > - Earlier CX CAS numbers (`20.59 MMAC/s`, `~0.93–1.66 tok/s`) were measured with **Nover 3 overclocking active (~220–240 MHz)** rather than stock 132 MHz.
 
-## `v2.0` Out-of-Distribution (OOD) Benchmark Scorecard
+## `v2.2` Verified Neuro-Symbolic Tool-Calling & Runtime Parity Scorecard
 
-Evaluated directly on the exported `Q4_0` 4-bit weights (`model_q4.bin.tns`) across unseen/OOD STEM prompts, typos, multi-step derivations, singularities, and off-topic refusals:
+Verified directly on host C (`gcc -O2 -DNSPIRE_HOST_TEST`) executing exported `NSQ4` weights (`model_q4.bin.tns`) with **`forward_batch2()` + static 16 KB speculative decoding** (100% bit-for-bit greedy parity with single-token `forward()`, `[ALIGN OK]` 32-byte alignment):
 
-| Model Pack (`model_q4.bin.tns`) | OOD Accuracy | Runtime & Format Integrity | Key Highlights & Remaining Limit |
-| --- | --- | --- | --- |
-| **English `v2.0`** (`35.93M` `Q4_0` STE-QAT) | **`25/26` (`96.2%`)** | `0/26` BF16-vs-`Q4_0` drift; `26/26` clean `<eos>`; `0` loops | Passes casual typos (`how many watts for 5v at 500ma`), 2-step & 3-step chained problems (`R_tot -> I -> P`, `F=ma -> d`, `V, R, t -> P -> E`), constants (`c = 3e8 m/s`), `sin(30 deg) = 0.5`, chain rule, Snell's law, LC resonance, pH, mitosis, `R = 0` & `sqrt(-9)` domain guards, and clean refusals. *Only miss: binary `101101` to decimal (`46` vs `45`).* |
-| **French `v2.0`** (`35.93M` `Q4_0` STE-QAT) | **`22/23` (`95.7%`)** | `23/23` strict ASCII; `23/23` clean `<eos>`; `0` loops | Passes casual phrasing without accents/apostrophes (`c est quoi la loi d ohm`, `combien de watts pour 5v 500ma`), multi-step chained derivations (`R_tot -> I -> P`, `F=ma -> d`, `U, R, t -> P -> E`), constants (`c = 3e8 m/s`), `sin(30 deg)`, `sin(2x)` derivative, Snell-Descartes, LC resonance, pH, mitosis, `R = 0` & `sqrt(-9)` domain guards, and clean refusals. *Only miss: binary `101101` to decimal (`42` vs `45`).* |
+- **Autonomous `<cas>` Symbolic Calculus & Algebra (EN + FR):** `derivative of x^3 + 2x` -> `[CAS] diff(x^3 + 2*x, x) = 3*x^2 + 2`; `integral of x^2 from 0 to 3` -> `[CAS] integrate(x^2, x, 0, 3) = 9`; `solve x^2 - 5x + 6 = 0` -> `[CAS] solve(...)`.
+- **Autonomous Multi-Tag Complex Polar Conversion (EN + FR):** `polar form of 2+2i` / `forme polaire de 2+2i` -> emits both `[CAS] abs(2+2i) = 2.82843 (sqrt(8))` and `[CAS] angle(2+2i) = 45 deg (0.785398 rad)` cleanly inside one answer.
+- **Autonomous `<plot>` Inline Graphing (EN + FR):** `plot sin(x)/x` / `trace sin(x)/x` -> renders `[PLOT] y=sin(x)/x [-10, 10]` directly inside the chat bubble.
+- **`g = 9.81 m/s^2` Mechanics, Shorthand & SI Conversions (EN + FR):** `free fall distance in 3s (g = 9.81)` / `chute libre distance en 3s` -> `[CALC] 0.5 * 9.81 * 3^2 = 44.145`; `R = ? if V = 9 V, I = 30 mA` / `R = ? si U = 9 V, I = 30 mA` -> `[CALC] 9 / (30 / 1000) = 300`; `5v 500ma` / `how many watts for 5v at 500ma` -> exact Ohm's law & power outputs.
 
-Examples on the Calculator (`v2.0`)
+Examples on the Calculator (`v2.2`)
 
-In the native `320x240` UI, `<calc>expr</calc>` blocks render cleanly as inline orange pills (`[ result > ]`); pressing `VAR` toggles the inset derivation drawer (`C: expr = result`):
+In the native `320x240` UI, `<calc>expr</calc>` blocks render as inline orange pills (`[ result > ]`), `<cas>expr</cas>` renders as cyan pills (`[ result > ]`), `<plot>expr</plot>` draws an inline graph, and pressing `VAR` toggles the inset derivation drawer (`C:` / `CAS:`):
 
 ```text
+[EN 37M]> polar form of 2+2i
+Polar form of 2+2i: magnitude r = [ 2.82843 (sqrt(8)) > ], angle theta = [ 45 deg (0.785398 rad) > ].
+  └─ VAR drawer: CAS: abs(2+2i) = 2.82843 (sqrt(8)) | CAS: angle(2+2i) = 45 deg (0.785398 rad)
+
+[EN 37M]> derivative of x^3 + 2x
+Using CAS: [ 3*x^2 + 2 > ].
+  └─ VAR drawer: CAS: diff(x^3 + 2*x, x) = 3*x^2 + 2
+
+[EN 37M]> plot sin(x)/x
+Here is the graph of f(x) = sin(x)/x:
+  └─ Renders inline 150x76 RGB565 curve with 4x4 grid, axes & domain [-10, 10]
+
+[EN 37M]> free fall distance in 3s (g = 9.81)
+In free fall from rest (g = 9.81 m/s^2), distance d = 0.5 * g * t^2 = [ 44.145 > ] m.
+  └─ VAR drawer: C: 0.5 * 9.81 * 3^2 = 44.145
+
 [EN 37M]> R = ? if V = 9 V, I = 30 mA
 Convert 30 mA = 30 / 1000 A. By Ohm's law, R = V / I = [ 300 > ] ohm.
   └─ VAR drawer: C: 9 / (30 / 1000) = 300
 
-[EN 37M]> how many watts for 5v at 500ma
-Convert 500 mA = 500 / 1000 A. Power P = V * I = [ 2.5 > ] W.
-  └─ VAR drawer: C: 5 * (500 / 1000) = 2.5
-
-[EN 37M]> Two resistors 10 ohm and 20 ohm in series on 12V. Find total power.
-Total resistance R = [ 30 > ] ohm. Current I = V / R = [ 0.4 > ] A. Power P = V * I = [ 4.8 > ] W.
-  └─ VAR drawer: C: 10 + 20 = 30 | 12 / 30 = 0.4 | 12 * 0.4 = 4.8
-
-[EN 37M]> Find current for V = 12 V and R = 0 ohm
-Division by zero is undefined: if R = 0 ohm, ideal Ohm's law gives an infinite short-circuit current.
-
 [EN 37M]> = 9 / (30 / 1000)
 Direct calculation (0 ms): [ 300 > ]
   └─ VAR drawer: C: 9 / (30 / 1000) = 300
-
-[EN 37M]> = cas solve(x^2-5*x+6=0, x)
-[ x = 2 or x = 3 > ]  (cyan CAS pill)
-  └─ VAR drawer: CAS: solve(x^2-5*x+6=0, x) = x = 2 or x = 3
-
-[EN 37M]> = plot sin(x)/x
-  └─ Renders inline 150x76 RGB565 curve with 4x4 grid, axes & domain caption [-10, 10]
 ```
 
 What's in This Repo
@@ -85,13 +88,13 @@ What's in This Repo
 
 `trainer/` — Python training & export pipelines (`trainer/v20/` contains the `v2.0` `35.93M` architecture `model_v2.py`, WSD pretrainer `train_wsd_v2.py`, OOD-hardened STE-QAT EN/FR SFT scripts `sft_v2_en.py` / `sft_v2_fr.py`, and `Q4_0` packager `export_v20.py`; `trainer/v12/` and legacy `trainer/` scripts remain preserved)
 
-How to Install & Run (Prebuilt Zip — `v2.1`)
+How to Install & Run (Prebuilt Zip — `v2.2`)
 
-- **English `v2.1` (`nspire-llm-v2.1-en.zip`, `18.05 MiB`)** and **French `v2.1` (`nspire-llm-v2.1-fr.zip`, `18.03 MiB`)** each bundle the updated `v2.1` `nspire_llm.tns` (`249,976` B), `bench.tns`, and the trained `v2.0` `model_q4.bin.tns` (`19.31 MiB`) + `tokenizer.bin.tns`.
-- `nspire_llm.tns` automatically prefers `model_q4.bin.tns` (`v2.0` `37M`) and remains backwards-compatible with `v1.2` `model_q8.bin.tns` (`18.4M`).
+- **English `v2.2` (`nspire-llm-v2.2-en.zip`, `18.05 MiB` / `18,928,136` B)** and **French `v2.2` (`nspire-llm-v2.2-fr.zip`, `18.03 MiB` / `18,906,130` B)** each bundle the optimized `v2.2` `nspire_llm.tns` (`237,232` B), `bench.tns` (`88,124` B), and the newly trained `v2.2` `280K` `Q4_0` STE-QAT `model_q4.bin.tns` (`20,252,716` B / `19.31 MiB`) + `tokenizer.bin.tns` (`54,236` B EN / `51,296` B FR).
+- `nspire_llm.tns` automatically prefers `model_q4.bin.tns` (`37M` `Q4_0`) and remains backwards-compatible with `v1.2` `model_q8.bin.tns` (`18.4M` `Q8_0`).
 
 1. Make sure Ndless is installed and active on your TI-Nspire CX / CX II CAS.
-2. Download `nspire-llm-v2.1-en.zip` and/or `nspire-llm-v2.1-fr.zip` from the Releases page and unzip on your computer.
+2. Download `nspire-llm-v2.2-en.zip` and/or `nspire-llm-v2.2-fr.zip` from the Releases page and unzip on your computer.
 3. Choose **single-language** (root) or **dual-language** (`en/` + `fr/`) installation under `/documents/nspire-llm/` (using TI-Nspire Computer Link, nLink, or TILP):
 
 Option A — Single language (all 4 files in root):
@@ -118,9 +121,9 @@ Option B — Both English & French side-by-side (for `TAB` / `/lang` switching):
     └── tokenizer.bin.tns
 ```
 
-4. Open `/documents/nspire-llm/nspire_llm.tns` on your calculator (`[1] English` or `[2] Francais` when both packs are present) and ask any math, physics, chemistry, electronics, or IPv4 question!
+4. Open `/documents/nspire-llm/nspire_llm.tns` on your calculator (`[1] English` or `[2] Francais` when both packs are present) and ask any math, physics, chemistry, electronics, CAS, plotting, or IPv4 question!
 
-Commands & `v2.1` UI Controls Inside the App
+Commands & `v2.2` UI Controls Inside the App
 
 `= <expr>` or `/calc <expr>` — Instant `0 ms` direct C scientific math evaluation (`+ - * / ^`, trig, `sqrt`, `ln`, `pi`, `e`)
 
@@ -172,18 +175,18 @@ make clean && make CX2=1   # TI-Nspire CX II / CX II-T CAS (default release targ
 make clean && make CX2=0   # Original TI-Nspire CX / CX CAS
 ```
 
-2. Train & Export `v2.0` `Q4_0` Weights (Python + CUDA)
+2. Train & Export `v2.2` `Q4_0` Weights (Python + CUDA)
 
 ```bash
 # 1. Stage 1 WSD Pretraining (3.50B tokens, lang = en or fr):
 python trainer/v20/train_wsd_v2.py --lang en --data-dir data/tokenized --out-dir runs/v20_en --total-steps 53400
 
-# 2. Stage 2 OOD-Hardened Q4_0 STE-QAT SFT:
-python trainer/v20/sft_v2_en.py --base-ckpt runs/v20_en/ckpt_final.pt --out-dir runs/v20_en_sft
+# 2. Stage 2 OOD-Hardened v2.2 Q4_0 STE-QAT SFT (280,000 pairs + 20% replay, autonomous <cas>/<plot>/<calc>):
+python trainer/v20/sft_v2_en.py --init-ckpt runs/v20_en/ckpt_final.pt --out-ckpt runs/v22_en_sft/sft_v22_en_final.pt
 # (or trainer/v20/sft_v2_fr.py for French)
 
 # 3. Export NSQ4 model_q4.bin.tns & package release zip:
-python trainer/v20/export_v20.py --lang en --ckpt runs/v20_en_sft/sft_v2_en_final.pt --out-dir release/v20_en --package-zip
+python trainer/v20/export_v20.py --lang en --ckpt runs/v22_en_sft/sft_v22_en_final.pt --out-dir release/v22_en --package-zip release/nspire-llm-v2.2-en.zip
 ```
 
 *(Earlier `v1.2` `18.42M` `Q8_0` scripts remain in `trainer/v12/`, and legacy `v1.0`/`v1.1` scripts remain in `trainer/`.)*
@@ -202,7 +205,9 @@ What's Next
 
 [x] Ship **`v2.1`** runtime update (per-question `256`-token KV cache reset while preserving visual chat scrollback + native `<cas>` symbolic bridge + inline `<plot>` 150×76 graphing + 26 custom TI math/French 5×7 glyphs & pretty-printer + all 4 Scratchpad palettes `π` / `trig` / `Ctrl+=` / `Book` + capacitive touchpad sliding + `DOC` quick-clear + crisp header badge)
 
-[ ] Benchmark live on-device `v2.1` `35.93M` `Q4_0` `tok/s` on physical TI-Nspire CX II-T CAS hardware
+[x] Ship **`v2.2`** (autonomous `<cas>` & `<plot>` neuro-symbolic tool-calling via `280K`-pair + `20%` Stage-1 replay `Q4_0` STE-QAT EN/FR models + ARM926EJ-S speed & cache optimizations: pre-widened 16-bit `SMLABB`/`SMLABT` 0-spill kernels, `forward_batch2` weight reuse, 32-byte L1 alignment, `-O3`/`-Os` flags, and static `16 KB` STEM speculative decoding with bit-for-bit greedy parity)
+
+[ ] Benchmark live on-device `v2.2` `35.93M` `Q4_0` `tok/s` on physical TI-Nspire CX II-T CAS hardware
 
 [ ] Explore multi-turn conversation history & longer context windows within the `22 MiB` heap budget
 

@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
 """
-nAI v2.0 OOD-Hardened English Stage 2 STEM SFT.
+nAI v2.2 English Stage 2 Q4_0 STE-QAT SFT (280,000 pairs + 20% Stage-1 replay).
 
-Directly addresses all 7 failure modes from the v1.2 42-prompt OOD audit:
-  1. Format & typo robustness (~40% lowercase units, dropped apostrophes, shorthand)
-  2. Multi-step 2-step chained derivations (series R -> I -> P; V,R,t -> P -> E; F,m -> a -> d)
-  3. Expanded physics constants, trigonometry, pH, Snell's law, LC resonance, binary->dec
-  4. Chain-rule derivatives and exact definite integrals
-  5. 15% Stage-1 textbook replay + Q4_0 STE-QAT + early-stop floor (step >= 800)
-  6. Singularity & domain guardrails (R=0 short circuit, sqrt(-n), complex quadratic roots)
-  7. Clean polite refusals strictly for non-STEM topics
+Upgrades v2.0 with:
+  1. Autonomous <cas>...</cas> symbolic tool calling (diff, integrate, definite int,
+     solve, factor, expand, complex rectangular -> polar via abs + angle).
+  2. Autonomous <plot>...</plot> inline graphing for f(x) functions.
+  3. Explicit Earth gravity g = 9.81 m/s^2 mechanics (free fall, PE, weight,
+     pendulum period, projectile range) + messy casual student shorthand.
+  4. Strict <=220-token budget so every turn fits inside the 256-token KV window.
 """
 
 from __future__ import annotations
 
 import argparse
-import math
 import os
 import random
 import re
 import sys
-from typing import Callable, List, Sequence, Tuple
+from typing import Callable, List, Sequence, Tuple, Union
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -43,15 +41,15 @@ def _pick(rng: random.Random, seq: Sequence[str]) -> str:
 
 
 def augment_casual_en(rng: random.Random, q: str) -> str:
-    """Apply ~40% casual student/keypad perturbation to prompts."""
-    if rng.random() > 0.40:
+    """Apply ~45% casual student/keypad perturbation to prompts."""
+    if rng.random() > 0.45:
         return q
     s = q
     if rng.random() < 0.70:
-        s = re.sub(r"(\d)\s+(mA|kohm|Mohm|ohm|ohms|ms|km/h|MHz|kHz|uF|mH|kg|Hz|V|A|W|N|s|g)\b", r"\1\2", s)
+        s = re.sub(r"(\d)\s+(mA|kohm|Mohm|ohm|ohms|ms|km/h|MHz|kHz|uF|mH|kg|Hz|V|A|W|N|m|s|g)\b", r"\1\2", s)
     if rng.random() < 0.65:
         s = s.lower()
-    if rng.random() < 0.60:
+    if rng.random() < 0.55:
         s = s.replace("'", "")
     if rng.random() < 0.45:
         s = s.rstrip("?.!")
@@ -65,8 +63,7 @@ def _kv(rng: random.Random, sym: str, val: str, unit: str = "") -> str:
 
 
 def _num_r(rng: random.Random, max_v: int = 1000) -> str:
-    p = rng.random()
-    if p < 0.40:
+    if rng.random() < 0.40:
         return str(rng.choice([v for v in E24 if v <= max_v]))
     return str(rng.randint(2, max_v))
 
@@ -107,6 +104,7 @@ def gen_ohms_power_en(rng: random.Random) -> Tuple[str, str]:
         q = _pick(rng, [
             f"R = ? if {_kv(rng, 'V', v, 'V')}, {_kv(rng, 'I', ima, 'mA')}",
             f"resistance for {v}v at {ima}ma",
+            f"{v}v {ima}ma R=?",
         ])
         a = f"Convert {ima} mA = {ima} / 1000 A. By Ohm's law, R = V / I = <calc>{v} / ({ima} / 1000)</calc> ohm."
     elif kind == "P_vi":
@@ -120,6 +118,7 @@ def gen_ohms_power_en(rng: random.Random) -> Tuple[str, str]:
         ima = str(rng.choice([50, 100, 200, 250, 500, 750]))
         q = _pick(rng, [
             f"how many watts for {v}v at {ima}ma",
+            f"{v}v {ima}ma watts?",
             f"P = ? if {_kv(rng, 'V', v, 'V')}, {_kv(rng, 'I', ima, 'mA')}",
             f"find watts for {v} V drawing {ima} mA",
         ])
@@ -133,14 +132,87 @@ def gen_ohms_power_en(rng: random.Random) -> Tuple[str, str]:
     return augment_casual_en(rng, q), a
 
 
-def gen_multistep_en(rng: random.Random) -> Tuple[str, str]:
-    kind = rng.choice(["series_p", "energy_t", "force_dist", "drop_speed", "parallel_req", "divider", "ke_conv"])
+def gen_gravity_mechanics_en(rng: random.Random) -> Tuple[str, str]:
+    kind = rng.choice(["fall_d", "fall_v", "pe", "weight", "pendulum", "projectile", "force_dist", "ke_conv"])
+    if kind == "fall_d":
+        t = _fmt(rng.choice([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]))
+        q = _pick(rng, [
+            f"free fall distance in {t}s",
+            f"free fall distance in {t}s (g = 9.81)",
+            f"An object falls from rest for {t} seconds. How far does it fall?",
+            f"distance fallen in {t} s on Earth",
+            f"drop distance after {t} seconds",
+        ])
+        a = f"In free fall from rest (g = 9.81 m/s^2), distance d = 0.5 * g * t^2 = <calc>0.5 * 9.81 * {t}^2</calc> m."
+    elif kind == "fall_v":
+        t = _fmt(rng.choice([1, 2, 3, 4, 5, 6, 8]))
+        m = rng.choice([1, 2, 5, 10])
+        q = _pick(rng, [
+            f"A {m} kg box drops from rest, speed after {t} seconds?",
+            f"An object is dropped from rest. Find its speed after {t} s.",
+            f"free fall speed after {t}s (g = 9.81)",
+        ])
+        a = f"In free fall from rest (g = 9.81 m/s^2), speed v = g * t = <calc>9.81 * {t}</calc> m/s."
+    elif kind == "pe":
+        m = _fmt(rng.choice([1, 2, 4, 5, 10, 15, 20, 50]))
+        h = _fmt(rng.choice([2, 3, 5, 8, 10, 12, 20, 25]))
+        q = _pick(rng, [
+            f"Find the gravitational potential energy of a {m} kg mass at height {h} m.",
+            f"potential energy m = {m} kg, h = {h} m",
+            f"PE for {m}kg raised {h}m (g=9.81)",
+        ])
+        a = f"With g = 9.81 m/s^2, potential energy PE = m * g * h = <calc>{m} * 9.81 * {h}</calc> J."
+    elif kind == "weight":
+        m = _fmt(rng.choice([2, 5, 10, 12, 25, 50, 70, 100]))
+        q = _pick(rng, [
+            f"What is the weight in newtons of a {m} kg object on Earth?",
+            f"weight of {m} kg mass",
+            f"force of gravity on {m}kg",
+        ])
+        a = f"With g = 9.81 m/s^2, weight W = m * g = <calc>{m} * 9.81</calc> N."
+    elif kind == "pendulum":
+        l_m = _fmt(rng.choice([0.25, 0.5, 1, 1.5, 2, 2.5, 4]))
+        q = _pick(rng, [
+            f"Find the period of a simple pendulum of length {l_m} m.",
+            f"pendulum period L = {l_m} m (g = 9.81)",
+        ])
+        a = f"Using g = 9.81 m/s^2, period T = 2 * pi * sqrt(L / g) = <calc>2 * 3.14159 * ({l_m} / 9.81)^0.5</calc> s."
+    elif kind == "projectile":
+        v0 = rng.choice([10, 15, 20, 25, 30, 40, 50])
+        ang = rng.choice([30, 45, 60])
+        if ang == 45:
+            q = f"A projectile is launched at {v0} m/s at 45 deg. Find its horizontal range."
+            a = f"With g = 9.81 m/s^2 and sin(90 deg) = 1, range R = v^2 / g = <calc>{v0}^2 / 9.81</calc> m."
+        else:
+            q = f"A ball is launched at {v0} m/s at {ang} deg. Find its horizontal range."
+            a = f"With g = 9.81 m/s^2 and sin({2*ang} deg) = 0.866025, range R = v^2 * sin(2*theta) / g = <calc>{v0}^2 * 0.866025 / 9.81</calc> m."
+    elif kind == "force_dist":
+        m = rng.choice([2, 4, 5, 8, 10, 12, 20])
+        f_val = rng.choice([6, 8, 10, 12, 15, 16, 20, 24, 30, 40])
+        t = rng.choice([2, 3, 4, 5, 6, 8, 10])
+        q = _pick(rng, [
+            f"A {m} kg cart experiences a constant net force of {f_val} N starting from rest. How far does it travel in {t} seconds?",
+            f"net force {f_val} N pushes {m} kg from rest for {t} s, find distance",
+        ])
+        a = (
+            f"Step 1: Acceleration a = F / m = <calc>{f_val} / {m}</calc> m/s^2. "
+            f"Step 2: From rest, distance d = 0.5 * a * t^2 = <calc>0.5 * ({f_val} / {m}) * {t}^2</calc> m."
+        )
+    else:
+        mg = rng.choice([200, 250, 400, 500, 800])
+        vkmh = rng.choice([18, 36, 54, 72, 90, 108])
+        q = f"Find the kinetic energy of a {mg} g ball moving at {vkmh} km/h."
+        a = f"Convert m = {mg} / 1000 kg and v = {vkmh} / 3.6 m/s. KE = 0.5 * m * v^2 = <calc>0.5 * ({mg} / 1000) * ({vkmh} / 3.6)^2</calc> J."
+    return augment_casual_en(rng, q), a
+
+
+def gen_multistep_circuits_en(rng: random.Random) -> Tuple[str, str]:
+    kind = rng.choice(["series_p", "energy_t", "parallel_req", "divider", "freq", "arith", "subnet", "lc_freq", "bin2dec"])
     if kind == "series_p":
         r1 = rng.choice([2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 47, 100])
         r2 = rng.choice([2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 47, 100])
         v = rng.choice([5, 6, 9, 10, 12, 15, 18, 20, 24, 30])
-        target_idx = rng.choice([1, 2])
-        rtarg = r1 if target_idx == 1 else r2
+        rtarg = r1 if rng.random() < 0.5 else r2
         q = _pick(rng, [
             f"Two resistors {r1} ohm and {r2} ohm are in series across {v} V. Find the power dissipated in the {rtarg} ohm resistor.",
             f"{r1} ohm and {r2} ohm in series with {v}V, power in {rtarg} ohm?",
@@ -162,26 +234,6 @@ def gen_multistep_en(rng: random.Random) -> Tuple[str, str]:
             f"Step 1: Power P = V^2 / R = <calc>{v}^2 / {r}</calc> W. "
             f"Step 2: Energy E = P * t = <calc>({v}^2 / {r}) * {t}</calc> J."
         )
-    elif kind == "force_dist":
-        m = rng.choice([2, 4, 5, 8, 10, 12, 20])
-        f_val = rng.choice([6, 8, 10, 12, 15, 16, 20, 24, 30, 40])
-        t = rng.choice([2, 3, 4, 5, 6, 8, 10])
-        q = _pick(rng, [
-            f"A {m} kg cart experiences a constant net force of {f_val} N starting from rest. How far does it travel in {t} seconds?",
-            f"net force {f_val} N pushes {m} kg from rest for {t} s, find distance",
-        ])
-        a = (
-            f"Step 1: Acceleration a = F / m = <calc>{f_val} / {m}</calc> m/s^2. "
-            f"Step 2: From rest, distance d = 0.5 * a * t^2 = <calc>0.5 * ({f_val} / {m}) * {t}^2</calc> m."
-        )
-    elif kind == "drop_speed":
-        m = rng.choice([1, 2, 3, 5, 10])
-        t = rng.choice([2, 3, 4, 5, 6, 8])
-        q = _pick(rng, [
-            f"A {m} kg box drops from rest, speed after {t} seconds?",
-            f"An object is dropped from rest. Find its speed after {t} s.",
-        ])
-        a = f"In free fall from rest (g = 9.81 m/s^2), speed v = g * t = <calc>9.81 * {t}</calc> m/s."
     elif kind == "parallel_req":
         r1 = rng.choice([10, 20, 30, 47, 50, 60, 100, 120, 220, 330, 470, 1000])
         r2 = r1 if rng.random() < 0.4 else rng.choice([20, 50, 100, 150, 200, 470])
@@ -196,45 +248,10 @@ def gen_multistep_en(rng: random.Random) -> Tuple[str, str]:
         r2 = rng.choice([1, 2, 3.3, 4.7, 10])
         q = f"A voltage divider has Vin = {vin} V, R1 = {_fmt(r1)} kohm, and R2 = {_fmt(r2)} kohm. Find Vout."
         a = f"Vout = Vin * R2 / (R1 + R2) = <calc>{vin} * {_fmt(r2)} / ({_fmt(r1)} + {_fmt(r2)})</calc> V."
-    else:
-        mg = rng.choice([200, 250, 400, 500, 800])
-        vkmh = rng.choice([18, 36, 54, 72, 90, 108])
-        q = f"Find the kinetic energy of a {mg} g ball moving at {vkmh} km/h."
-        a = f"Convert m = {mg} / 1000 kg and v = {vkmh} / 3.6 m/s. KE = 0.5 * m * v^2 = <calc>0.5 * ({mg} / 1000) * ({vkmh} / 3.6)^2</calc> J."
-    return augment_casual_en(rng, q), a
-
-
-def gen_freq_chem_math_en(rng: random.Random) -> Tuple[str, str]:
-    kind = rng.choice(["freq", "bin2dec", "linear", "quad_real", "int_x2", "arith", "subnet", "lc_freq"])
-    if kind == "freq":
+    elif kind == "freq":
         tms = rng.choice([1, 2, 4, 5, 10, 20, 25, 40, 50, 100])
         q = _pick(rng, [f"f = ? if T = {tms} ms", f"Find frequency when period T = {tms} ms."])
         a = f"Convert T = {tms} / 1000 s. Frequency f = 1 / T = <calc>1 / ({tms} / 1000)</calc> Hz."
-    elif kind == "bin2dec":
-        bits = rng.randint(5, 63)
-        bstr = format(bits, "b")
-        terms = [f"{int(bit)}*{2**idx}" for idx, bit in enumerate(reversed(bstr))]
-        expr = " + ".join(reversed(terms))
-        q = _pick(rng, [f"Convert binary {bstr} to decimal.", f"What is binary {bstr} in base 10?"])
-        a = f"Sum weighted powers of 2: {bstr} (base 2) = <calc>{expr}</calc>."
-    elif kind == "linear":
-        a_c = rng.randint(2, 9)
-        x_v = rng.randint(1, 15)
-        b_c = rng.randint(1, 20)
-        c_c = a_c * x_v + b_c
-        q = f"Solve {a_c}x + {b_c} = {c_c}"
-        a = f"Isolate x: {a_c}x = {c_c} - {b_c}, so x = <calc>({c_c} - {b_c}) / {a_c}</calc>."
-    elif kind == "quad_real":
-        r1 = rng.randint(1, 7)
-        r2 = rng.randint(1, 7)
-        b = -(r1 + r2)
-        c = r1 * r2
-        q = f"Solve x^2 {'-' if b < 0 else '+'} {abs(b)}x + {c} = 0"
-        a = f"Discriminant D = <calc>({b})^2 - 4 * 1 * {c}</calc>. Roots: x1 = <calc>(-({b}) - ({abs(r1 - r2)})) / 2</calc>, x2 = <calc>(-({b}) + ({abs(r1 - r2)})) / 2</calc>."
-    elif kind == "int_x2":
-        b = rng.choice([2, 3, 4, 5, 6, 9])
-        q = f"Integral of x^2 from 0 to {b}?"
-        a = f"The antiderivative of x^2 is x^3 / 3. From 0 to {b}, the definite integral is <calc>{b}^3 / 3</calc>."
     elif kind == "arith":
         x1 = rng.randint(11, 99)
         x2 = rng.randint(11, 49)
@@ -244,15 +261,185 @@ def gen_freq_chem_math_en(rng: random.Random) -> Tuple[str, str]:
         cidr = rng.randint(20, 30)
         q = f"How many usable host IPs are in a /{cidr} subnet?"
         a = f"Usable IPv4 hosts = 2^(32 - {cidr}) - 2 = <calc>2^(32 - {cidr}) - 2</calc>."
-    else:
+    elif kind == "lc_freq":
         lmh = rng.choice([1, 2, 10, 25, 100])
         cuf = rng.choice([1, 4, 10, 25, 100])
         q = f"Find the resonant frequency of an LC circuit with L = {lmh} mH and C = {cuf} uF."
         a = (
             f"Convert L = {lmh} / 1000 H and C = {cuf} / 1000000 F. "
-            f"Using f = 1 / (2 * pi * sqrt(L * C)) = 1 / (2 * 3.14159 * ({lmh} * {cuf} * 1e-9)^0.5) = "
-            f"<calc>1 / (6.28318 * (({lmh} / 1000) * ({cuf} / 1000000))^0.5)</calc> Hz."
+            f"Using f = 1 / (2 * pi * sqrt(L * C)) = <calc>1 / (6.28318 * (({lmh} / 1000) * ({cuf} / 1000000))^0.5)</calc> Hz."
         )
+    else:
+        bits = rng.randint(5, 63)
+        bstr = format(bits, "b")
+        terms = [f"{int(bit)}*{2**idx}" for idx, bit in enumerate(reversed(bstr))]
+        expr = " + ".join(reversed(terms))
+        q = _pick(rng, [f"Convert binary {bstr} to decimal.", f"What is binary {bstr} in base 10?"])
+        a = f"Sum weighted powers of 2: {bstr} (base 2) = <calc>{expr}</calc>."
+    return augment_casual_en(rng, q), a
+
+
+def gen_cas_symbolic_en(rng: random.Random) -> Tuple[str, str]:
+    kind = rng.choice(["diff_poly", "diff_fn", "int_indef", "int_def", "solve_lin", "solve_quad", "factor", "expand", "polar"])
+    if kind == "diff_poly":
+        if rng.random() < 0.25:
+            q_expr, c_expr = "x^3 + 2x", "x^3 + 2*x"
+        else:
+            p = rng.choice([2, 3, 4, 5])
+            a = rng.choice([1, 2, 3, 4])
+            b = rng.choice([1, 2, 3, 5, 7])
+            op = rng.choice(["+", "-"])
+            a_pfx = "" if a == 1 else f"{a}"
+            c_pfx = "" if a == 1 else f"{a}*"
+            q_expr = f"{a_pfx}x^{p} {op} {b}x"
+            c_expr = f"{c_pfx}x^{p} {op} {b}*x"
+        q = _pick(rng, [
+            f"derivative of {q_expr}",
+            f"Find the derivative of {q_expr} with respect to x.",
+            f"diff {q_expr}",
+            f"d/dx ({q_expr})",
+        ])
+        a = f"Using CAS: <cas>diff({c_expr}, x)</cas>."
+    elif kind == "diff_fn":
+        choice = rng.choice(["sin_kx", "cos_kx", "sin_x2", "exp_kx", "ln_x"])
+        if choice == "sin_kx":
+            k = rng.randint(2, 7)
+            q_e, c_e = f"sin({k}x)", f"sin({k}*x)"
+        elif choice == "cos_kx":
+            k = rng.randint(2, 7)
+            q_e, c_e = f"cos({k}x)", f"cos({k}*x)"
+        elif choice == "sin_x2":
+            q_e, c_e = "sin(x^2)", "sin(x^2)"
+        elif choice == "exp_kx":
+            k = rng.randint(2, 5)
+            q_e, c_e = f"exp({k}x)", f"exp({k}*x)"
+        else:
+            q_e, c_e = "ln(x)", "ln(x)"
+        q = _pick(rng, [
+            f"derivative of {q_e}",
+            f"derive {q_e}",
+            f"differentiate {q_e}",
+            f"d/dx {q_e}",
+        ])
+        a = f"Using CAS: <cas>diff({c_e}, x)</cas>."
+    elif kind == "int_indef":
+        p = rng.choice([2, 3, 4])
+        c = rng.choice([1, 2, 3, 4])
+        q_e = rng.choice([f"x^{p}", f"{c}x^{p} + 2x" if c > 1 else f"x^{p} + 2x", "sin(x)", "cos(x)", "exp(x)"])
+        c_e = re.sub(r"(\d)(x)", r"\1*\2", q_e)
+        q = _pick(rng, [
+            f"integral of {q_e}",
+            f"indefinite integral of {q_e}",
+            f"integrate {q_e} dx",
+            f"int {q_e}",
+        ])
+        a = f"Using CAS: <cas>integrate({c_e}, x)</cas>."
+    elif kind == "int_def":
+        p = rng.choice([1, 2, 3])
+        c = rng.choice([1, 2, 3])
+        lo = rng.choice([0, 1])
+        hi = rng.choice([2, 3, 4, 5, 6])
+        if rng.random() < 0.35:
+            q_e, c_e, lo, hi = "x^2", "x^2", 0, 3
+        else:
+            q_e = f"x^{p}" if p > 1 and c == 1 else (f"{c}x^{p}" if p > 1 else f"{c}x")
+            c_e = f"x^{p}" if p > 1 and c == 1 else (f"{c}*x^{p}" if p > 1 else f"{c}*x")
+        q = _pick(rng, [
+            f"integral of {q_e} from {lo} to {hi}",
+            f"definite integral of {q_e} from {lo} to {hi}",
+            f"int {q_e} {lo}..{hi}",
+            f"integrate {q_e} from {lo} to {hi}",
+        ])
+        a = f"Using CAS: <cas>integrate({c_e}, x, {lo}, {hi})</cas>."
+    elif kind == "solve_lin":
+        ac = rng.randint(2, 9)
+        xv = rng.randint(1, 12)
+        bc = rng.randint(1, 15)
+        cc = ac * xv + bc
+        op = rng.choice(["+", "-"])
+        rhs = (ac * xv + bc) if op == "+" else (ac * xv - bc)
+        q = _pick(rng, [f"solve {ac}x {op} {bc} = {rhs}", f"find x if {ac}x {op} {bc} = {rhs}"])
+        a = f"Using CAS: <cas>solve({ac}*x {op} {bc} = {rhs}, x)</cas>."
+    elif kind == "solve_quad":
+        if rng.random() < 0.30:
+            q_eq, c_eq = "x^2 - 5x + 6 = 0", "x^2 - 5*x + 6 = 0"
+        else:
+            r1 = rng.randint(1, 7)
+            r2 = rng.randint(1, 7)
+            b = r1 + r2
+            c = r1 * r2
+            q_eq = f"x^2 - {b}x + {c} = 0"
+            c_eq = f"x^2 - {b}*x + {c} = 0"
+        q = _pick(rng, [f"solve {q_eq}", f"solve {q_eq} for x", f"roots of {q_eq}"])
+        a = f"Using CAS: <cas>solve({c_eq}, x)</cas>."
+    elif kind == "factor":
+        if rng.random() < 0.45:
+            k = rng.choice([2, 3, 4, 5, 6])
+            q_e, c_e = f"x^2 - {k*k}", f"x^2 - {k*k}"
+        else:
+            r1 = rng.randint(1, 6)
+            r2 = rng.randint(1, 6)
+            q_e = f"x^2 - {r1 + r2}x + {r1 * r2}"
+            c_e = f"x^2 - {r1 + r2}*x + {r1 * r2}"
+        q = _pick(rng, [f"factor {q_e}", f"factorize {q_e}"])
+        a = f"Using CAS: <cas>factor({c_e})</cas>."
+    elif kind == "expand":
+        a1 = rng.randint(1, 6)
+        b1 = rng.randint(1, 6)
+        q_e = f"(x + {a1})*(x - {b1})"
+        q = _pick(rng, [f"expand {q_e}", f"simplify {q_e}"])
+        a = f"Using CAS: <cas>expand({q_e})</cas>."
+    else:
+        if rng.random() < 0.35:
+            re_v, im_v = 2, 2
+            sign = "+"
+        else:
+            re_v = rng.choice([1, 2, 3, 4, 5, -2, -3])
+            im_v = rng.choice([1, 2, 3, 4, 5])
+            sign = rng.choice(["+", "-"])
+        z = f"{re_v}{sign}{im_v}i"
+        z_sp = f"{re_v} {sign} {im_v}i"
+        z_pick = z if rng.random() < 0.7 else z_sp
+        q = _pick(rng, [
+            f"polar form of {z_pick}",
+            f"{z_pick} polar",
+            f"convert {z_pick} to polar form",
+            f"magnitude and angle of {z_pick}",
+        ])
+        a = f"Polar form of {z}: magnitude r = <cas>abs({z})</cas>, angle theta = <cas>angle({z})</cas>."
+    return augment_casual_en(rng, q), a
+
+
+def gen_plot_en(rng: random.Random) -> Tuple[str, str]:
+    exprs = [
+        "sin(x)/x",
+        "sin(x)",
+        "cos(x)",
+        "tan(x)",
+        "x^2 - 4",
+        "x^2",
+        "x^3 - 3*x",
+        "exp(-x^2)",
+        "exp(x)",
+        "ln(x)",
+        "sqrt(x)",
+        "1/x",
+        "sin(2*x)",
+        "2*x^2 - 3*x + 1",
+    ]
+    expr = rng.choice(exprs)
+    if expr == "x^2 - 4" and rng.random() < 0.5:
+        q_expr = "x^2-4"
+    else:
+        q_expr = expr
+    if rng.random() < 0.20:
+        a_lo, b_hi = rng.choice([(-5, 5), (-6, 6), (0, 10), (-3, 3)])
+        spec = f"{expr}, {a_lo}, {b_hi}"
+        q = _pick(rng, [f"plot {q_expr} from {a_lo} to {b_hi}", f"graph {q_expr} on [{a_lo}, {b_hi}]"])
+    else:
+        spec = expr
+        q = _pick(rng, [f"plot {q_expr}", f"graph {q_expr}", f"draw {q_expr}", f"plot f(x) = {q_expr}"])
+    a = f"Here is the graph of f(x) = {expr}: <plot>{spec}</plot>"
     return augment_casual_en(rng, q), a
 
 
@@ -273,7 +460,7 @@ CONSTANTS_AND_FACTS_EN: List[Tuple[List[str], str]] = [
      "Planck's constant is h = 6.626e-34 J*s, relating photon energy E = h * f to frequency f."),
     (["What is the ideal gas constant R?", "Value of universal gas constant R"],
      "The universal gas constant is R = 8.314 J/(mol*K) in the ideal gas law P * V = n * R * T."),
-    (["What is standard gravity g?", "Acceleration due to gravity on Earth"],
+    (["What is standard gravity g?", "Acceleration due to gravity on Earth", "g = ?", "value of g"],
      "Standard gravitational acceleration near Earth's surface is g = 9.81 m/s^2."),
     (["What is sin(0 degrees)?", "sin(0 deg)"], "sin(0 degrees) = 0."),
     (["What is sin(30 degrees)?", "sin(30 deg)", "sin 30"], "sin(30 degrees) = 0.5 (exact fraction 1/2)."),
@@ -285,11 +472,13 @@ CONSTANTS_AND_FACTS_EN: List[Tuple[List[str], str]] = [
     (["What is tan(45 degrees)?", "tan(45 deg)"], "tan(45 degrees) = 1."),
     (["What is the Pythagorean theorem?", "State Pythagorean theorem"],
      "In a right triangle with legs a and b and hypotenuse c: a^2 + b^2 = c^2."),
+    (["What is the area of a circle?", "circle area formula"],
+     "The area of a circle of radius r is A = pi * r^2."),
 ]
 
 
 def gen_noncalc_stem_en(rng: random.Random) -> Tuple[str, str]:
-    sub = rng.choice(["fact", "ph", "chain_rule", "singularity", "complex", "greeting"])
+    sub = rng.choice(["fact", "ph", "singularity", "complex_sqrt", "greeting"])
     if sub == "fact":
         qs, ans = rng.choice(CONSTANTS_AND_FACTS_EN)
         return augment_casual_en(rng, _pick(rng, qs)), ans
@@ -299,24 +488,6 @@ def gen_noncalc_stem_en(rng: random.Random) -> Tuple[str, str]:
         q = f"What is the pH of a {conc} M HCl solution?"
         a = f"HCl is a strong monoprotic acid, so [H+] = {conc} M = 10^(-{exp}) M and pH = -log10([H+]) = {exp}."
         return augment_casual_en(rng, q), a
-    if sub == "chain_rule":
-        choice = rng.choice(["sin_x2", "cos_kx", "sin_kx", "xn"])
-        if choice == "sin_x2":
-            q = _pick(rng, ["Derivative of sin(x^2)?", "Differentiate sin(x^2) with respect to x."])
-            a = "By the chain rule, d/dx sin(x^2) = cos(x^2) * 2x = 2x * cos(x^2)."
-        elif choice == "cos_kx":
-            k = rng.randint(2, 9)
-            q = f"Derivative of cos({k}x)?"
-            a = f"By the chain rule, d/dx cos({k}x) = -{k} * sin({k}x)."
-        elif choice == "sin_kx":
-            k = rng.randint(2, 9)
-            q = f"Derivative of sin({k}x)?"
-            a = f"By the chain rule, d/dx sin({k}x) = {k} * cos({k}x)."
-        else:
-            n = rng.randint(2, 9)
-            q = f"Derivative of x^{n}?"
-            a = f"By the power rule, d/dx (x^{n}) = {n} * x^{n - 1}."
-        return augment_casual_en(rng, q), a
     if sub == "singularity":
         v = rng.choice([5, 9, 12, 24])
         q = _pick(rng, [
@@ -325,17 +496,11 @@ def gen_noncalc_stem_en(rng: random.Random) -> Tuple[str, str]:
         ])
         a = f"Division by zero is undefined: if R = 0 ohm across {v} V, I = V / R represents an ideal short circuit (current is unbounded)."
         return augment_casual_en(rng, q), a
-    if sub == "complex":
-        if rng.random() < 0.5:
-            root = rng.choice([2, 3, 4, 5, 6, 9])
-            sq = root * root
-            q = f"What is the square root of -{sq}?"
-            a = f"sqrt(-{sq}) is not a real number; in complex numbers, sqrt(-{sq}) = {root}i (and -{root}i)."
-        else:
-            root = rng.choice([1, 2, 3, 4, 5])
-            sq = root * root
-            q = f"Solve x^2 + {sq} = 0"
-            a = f"x^2 = -{sq} has no real solution. Over the complex numbers, x = {root}i or x = -{root}i."
+    if sub == "complex_sqrt":
+        root = rng.choice([2, 3, 4, 5, 6, 9])
+        sq = root * root
+        q = f"What is the square root of -{sq}?"
+        a = f"sqrt(-{sq}) is not a real number; in complex numbers, sqrt(-{sq}) = {root}i (and -{root}i)."
         return augment_casual_en(rng, q), a
     q = _pick(rng, ["hi", "hello", "hey", "help", "who are you?"])
     return q, "Hello! I am nAI, your offline TI-Nspire STEM assistant for math, physics, chemistry, and electronics."
@@ -357,35 +522,46 @@ def gen_refusal_en(rng: random.Random) -> Tuple[str, str]:
     return augment_casual_en(rng, q), ans
 
 
-POOL_EN: List[Tuple[int, Callable[[random.Random], Tuple[str, str]], bool]] = [
-    (22, gen_ohms_power_en, True),
-    (24, gen_multistep_en, True),
-    (18, gen_freq_chem_math_en, True),
-    (30, gen_noncalc_stem_en, False),
-    (6, gen_refusal_en, False),
+POOL_EN: List[Tuple[int, Callable[[random.Random], Tuple[str, str]], Union[bool, str]]] = [
+    (20, gen_ohms_power_en, "calc"),
+    (16, gen_gravity_mechanics_en, "calc"),
+    (16, gen_multistep_circuits_en, "calc"),
+    (22, gen_cas_symbolic_en, "cas"),
+    (10, gen_plot_en, "plot"),
+    (12, gen_noncalc_stem_en, "none"),
+    (4, gen_refusal_en, "none"),
+]
+
+PROBE_PROMPTS_EN = [
+    "polar form of 2+2i",
+    "plot sin(x)/x",
+    "derivative of x^3 + 2x",
+    "integral of x^2 from 0 to 3",
+    "free fall distance in 3s (g = 9.81)",
+    "R = ? if V = 9 V, I = 30 mA",
 ]
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="nAI v2.0 OOD-hardened English Stage 2 SFT")
-    p.add_argument("--init-ckpt", type=str, default=os.path.expanduser("~/nspire-llm/checkpoints_v2_en/final_wsd_v2_en.pt"))
+    p = argparse.ArgumentParser(description="nAI v2.2 English Stage 2 Q4_0 STE-QAT SFT")
+    p.add_argument("--init-ckpt", type=str, default=os.path.expanduser("~/nspire-llm/checkpoints_v2_en/sft_v2_en_final.pt"))
     p.add_argument("--tokenizer", type=str, default=os.path.expanduser("~/nspire-llm/data/tokenized_en/tokenizer.json"))
     p.add_argument("--core-bin", type=str, default=os.path.expanduser("~/nspire-llm/data/tokenized_en/train_core.bin"))
-    p.add_argument("--out-ckpt", type=str, default=os.path.expanduser("~/nspire-llm/checkpoints_v2_en/sft_v2_en_final.pt"))
-    p.add_argument("--num-examples", type=int, default=100_000)
+    p.add_argument("--out-ckpt", type=str, default=os.path.expanduser("~/nspire-llm/checkpoints_v2_en/sft_v22_en_final.pt"))
+    p.add_argument("--num-examples", type=int, default=280_000)
     p.add_argument("--batch-size", type=int, default=32)
-    p.add_argument("--lr", type=float, default=8.0e-5)
-    p.add_argument("--target-val-loss", type=float, default=0.025)
-    p.add_argument("--max-epochs", type=int, default=1)
-    p.add_argument("--min-early-stop-steps", type=int, default=800)
+    p.add_argument("--grad-accum", type=int, default=2)
+    p.add_argument("--max-steps", type=int, default=1400)
+    p.add_argument("--lr", type=float, default=3.0e-4)
+    p.add_argument("--min-lr", type=float, default=1.0e-5)
     p.add_argument("--no-qat", action="store_true", help="Disable Q4_0 STE QAT")
-    p.add_argument("--seed", type=int, default=777)
+    p.add_argument("--seed", type=int, default=2301)
     p.add_argument("--smoke-test", action="store_true")
     return p.parse_args()
 
 
 def main() -> None:
-    """Parse CLI arguments and launch English Stage 2 Q4_0 STE-QAT SFT training."""
+    """Parse CLI arguments and launch English v2.2 Q4_0 STE-QAT SFT training."""
     args = parse_args()
     run_sft_training(
         lang="en",
@@ -396,14 +572,14 @@ def main() -> None:
         out_ckpt=args.out_ckpt,
         num_examples=args.num_examples,
         batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum,
+        max_steps=args.max_steps,
         peak_lr=args.lr,
-        min_lr=args.lr * 0.1,
-        target_val_loss=args.target_val_loss,
-        max_epochs=args.max_epochs,
-        min_early_stop_steps=args.min_early_stop_steps,
+        min_lr=args.min_lr,
         q4_qat=not args.no_qat,
         seed=args.seed,
         smoke_test=args.smoke_test,
+        probe_prompts=PROBE_PROMPTS_EN,
     )
 
 

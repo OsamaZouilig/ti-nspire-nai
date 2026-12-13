@@ -1,24 +1,22 @@
 /*
- * nAI v2.1 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
+ * nAI v2.2 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
  *
  * Architecture & Hardware Target:
  *   - Runs natively offline on TI-Nspire CX / CX II CAS (32-bit ARM926EJ-S,
  *     no hardware FPU, ~22–24 MB max contiguous malloc(), 32,768 Hz crystal timer).
  *   - Supports 4-bit Q4_0 ("NSQ4" v1: 18 B per 32-weight block = fp16 scale +
- *     16 packed nibbles) for the ~35.93M-param v2.0/v2.1 models, plus full
+ *     16 packed nibbles) for ~35.93M-param v2.0/v2.2 models, plus full
  *     backwards compatibility with 8-bit Q8_0 ("NSQ8" v1) v1.2 models.
  *
- * Key Design Choices:
- *   1. Three-tier model loader (load_model): prefers a single contiguous RAM
- *      blob to eliminate flash fread/fseek overhead, falling back cleanly to
- *      per-tensor RAM allocation and finally single-layer flash streaming.
- *   2. Zero-spill ARMv5TE DSP kernels: 2-row tiled dot32_2row_q4 / dot32_2row_q8
- *      accumulate integer MACs via single-cycle SMLABB with fixed-point scales
- *      (Q8.24 / Q16.16) so soft-float conversion happens only once per row.
- *   3. Per-turn INT8 KV cache reset: every submitted prompt resets kv_pos to 0
- *      so each question enjoys the full 256-token context window while keeping
- *      visual chat bubbles and <calc> drawers intact in the RGB565 UI.
- *   4. Native <calc>...</calc> tool-calling & instant `=` C math evaluator.
+ * v2.2 Speed Optimizations:
+ *   1. 32-byte ARM926EJ-S cache-line alignment across all weight tensors,
+ *      activations, quantized scratch vectors, KV caches, and RoPE tables, plus
+ *      precomputed inv_sqrt_head and inv_dim constants at startup.
+ *   2. Zero-spill unrolled ARMv5TE SMLABB/SMLABT kernels using pre-widened
+ *      int16_t activations (2x fewer loads and 2x fewer branches) and 2-token
+ *      weight-reuse kernels (matmul_q4_batch2 / forward_batch2).
+ *   3. Exact-greedy STEM N-gram / suffix speculative decoding (~16 KB static
+ *      draft table) + 2-token batched prompt prefill.
  */
 
 #if !defined(NSPIRE_HOST_TEST)
@@ -195,7 +193,8 @@ typedef struct {
 } Q8Tensor;
 
 typedef struct {
-    int8_t  *q;        /* [n_elems] dynamic INT8 activations */
+    int8_t  *q;        /* [n_elems] dynamic INT8 activations (Q8_0) */
+    int16_t *q16;      /* [n_elems] 32B-aligned INT16 activations (SMLABB/SMLABT Q4_0) */
     int32_t *s;        /* [n_elems / 32] Q16.16 block max-abs scale */
     int32_t *sum8;     /* [n_elems / 32] 8 * sum(q[0..31]) for Q4_0 offset removal */
 } Q8Vec;
@@ -223,7 +222,8 @@ typedef struct {
     Q8Header      cfg;
     int           is_q4;         /* 1 for NSQ4 (Q4_0), 0 for NSQ8 (Q8_0) */
     LoadMode      load_mode;
-    uint8_t      *blob;          /* contiguous whole-model RAM buffer if preloaded */
+    uint8_t      *blob_raw;      /* original malloc pointer for aligned contiguous blob */
+    uint8_t      *blob;          /* contiguous whole-model buffer (weights 32B-aligned) */
     FILE         *stream_fp;     /* open model file handle in LOAD_MODE_STREAMING */
     long         *layer_offsets; /* [n_layers] byte offsets in stream_fp */
     int           loaded_layer;  /* currently cached layer index in streaming mode */
@@ -246,12 +246,28 @@ typedef struct {
     float  *v;           /* [kv_dim] value */
     float  *att;         /* [n_heads * seq_len] attention scores */
     float  *logits;      /* [vocab_size] output logits */
+
+    /* Second token slot for 2-token batched prefill & speculative verification */
+    float  *x2;          /* [dim] */
+    float  *xb_b2;       /* [dim] */
+    float  *xb2_b2;      /* [dim] */
+    float  *hb_b2;       /* [hidden_dim] */
+    float  *hb2_b2;      /* [hidden_dim] */
+    Q8Vec   xq2;         /* [max(dim, hidden_dim)] */
+    float  *q2;          /* [dim] */
+    float  *k2;          /* [kv_dim] */
+    float  *v2;          /* [kv_dim] */
+    float  *att2;        /* [n_heads * seq_len] */
+    float  *logits2;     /* [vocab_size] */
+
     int8_t *key_cache;   /* [n_layers * seq_len * kv_dim] INT8 K cache */
     float  *key_scales;  /* [n_layers * seq_len] per-token K dequant scale */
     int8_t *value_cache; /* [n_layers * seq_len * kv_dim] INT8 V cache */
     float  *value_scales;/* [n_layers * seq_len] per-token V dequant scale */
     float  *rope_cos;    /* [seq_len * (head_size / 2)] precomputed cos */
     float  *rope_sin;    /* [seq_len * (head_size / 2)] precomputed sin */
+    float   inv_sqrt_head; /* precomputed 1 / sqrt(head_size) */
+    float   inv_dim;       /* precomputed 1 / dim */
     int     kv_pos;      /* current KV cache position (reset per turn) */
 } RunState;
 
@@ -275,8 +291,36 @@ typedef struct {
 } Tokenizer;
 
 /* =========================================================================
- * Memory & File Loading Helpers
+ * 32-Byte Cache-Line Aligned Allocators & File Loading Helpers
  * ========================================================================= */
+
+static void *aligned32_alloc(size_t bytes) {
+    if (bytes == 0) {
+        bytes = 1;
+    }
+    void *raw = malloc(bytes + 32u + sizeof(void *));
+    if (!raw) {
+        return NULL;
+    }
+    uintptr_t addr = ((uintptr_t)raw + sizeof(void *) + 31u) & ~(uintptr_t)31u;
+    ((void **)addr)[-1] = raw;
+    return (void *)addr;
+}
+
+static void *aligned32_calloc(size_t count, size_t elem_size) {
+    size_t bytes = count * elem_size;
+    void *p = aligned32_alloc(bytes);
+    if (p && bytes > 0) {
+        memset(p, 0, bytes);
+    }
+    return p;
+}
+
+static void aligned32_free(void *ptr) {
+    if (ptr) {
+        free(((void **)ptr)[-1]);
+    }
+}
 
 static int read_exact(FILE *f, void *dst, size_t bytes) {
     return fread(dst, 1, bytes, f) == bytes;
@@ -290,18 +334,18 @@ static int alloc_q_tensor(Q8Tensor *t, size_t n_elems, int is_q4) {
     t->s = NULL;
     t->q4 = NULL;
     if (t->is_q4) {
-        t->q4 = (Q4Block *)malloc(n_blocks * sizeof(Q4Block));
+        t->q4 = (Q4Block *)aligned32_alloc(n_blocks * sizeof(Q4Block));
         if (!t->q4) {
             t->n_elems = 0;
             return 0;
         }
         return 1;
     }
-    t->q = (int8_t *)malloc(n_elems);
-    t->s = (int32_t *)malloc(n_blocks * sizeof(int32_t));
+    t->q = (int8_t *)aligned32_alloc(n_elems);
+    t->s = (int32_t *)aligned32_alloc(n_blocks * sizeof(int32_t));
     if (!t->q || !t->s) {
-        free(t->q);
-        free(t->s);
+        aligned32_free(t->q);
+        aligned32_free(t->s);
         t->q = NULL;
         t->s = NULL;
         t->n_elems = 0;
@@ -327,9 +371,9 @@ static int read_q_tensor(FILE *f, Q8Tensor *t, size_t n_elems, int is_q4) {
 }
 
 static void free_q_tensor(Q8Tensor *t) {
-    free(t->q);
-    free(t->s);
-    free(t->q4);
+    aligned32_free(t->q);
+    aligned32_free(t->s);
+    aligned32_free(t->q4);
     t->q = NULL;
     t->s = NULL;
     t->q4 = NULL;
@@ -448,7 +492,7 @@ static float *bind_f32_from_blob(uint8_t **ptr, size_t n_elems, int *aligned_ok)
 static void free_model(Model *m) {
     if (m->load_mode == LOAD_MODE_CONTIGUOUS) {
         free(m->layers);
-        free(m->blob);
+        free(m->blob_raw);
     } else {
         free_q_tensor(&m->token_emb);
         if (m->layers) {
@@ -549,18 +593,22 @@ static int load_model(const char *path, Model *m) {
     }
 
     /*
-     * 1. Fast path: single contiguous RAM preload (eliminates all per-token
-     *    flash fread/fseek overhead on 22-24 MB CX / CX II heaps).
+     * 1. Fast path: single contiguous RAM preload (with padding so weights start
+     *    right at a 32-byte ARM926EJ-S cache-line boundary after Q8Header).
      */
-    uint8_t *blob = (uint8_t *)malloc(total_bytes);
-    if (blob != NULL && (((uintptr_t)blob & 3u) == 0u)) {
+    size_t hdr_pad = (32u - (sizeof(Q8Header) % 32u)) % 32u;
+    uint8_t *blob_raw = (uint8_t *)malloc(total_bytes + 32u + hdr_pad);
+    if (blob_raw != NULL) {
+        uintptr_t base32 = ((uintptr_t)blob_raw + 31u) & ~(uintptr_t)31u;
+        uint8_t *blob = (uint8_t *)(base32 + hdr_pad);
         LayerWeights *layers = (LayerWeights *)calloc((size_t)n_layers, sizeof(LayerWeights));
-        if (layers != NULL && fseek(f, 0, SEEK_SET) == 0 &&
-            read_exact(f, blob, total_bytes)) {
+        if (layers != NULL && (((uintptr_t)blob & 3u) == 0u) &&
+            fseek(f, 0, SEEK_SET) == 0 && read_exact(f, blob, total_bytes)) {
             int aligned_ok = 1;
             m->cfg = hdr;
             m->is_q4 = is_q4;
             m->load_mode = LOAD_MODE_CONTIGUOUS;
+            m->blob_raw = blob_raw;
             m->blob = blob;
             m->layers = layers;
             m->loaded_layer = -1;
@@ -597,7 +645,7 @@ static int load_model(const char *path, Model *m) {
         }
         free(layers);
     }
-    free(blob);
+    free(blob_raw);
 
     /*
      * 2. Fallback: per-tensor RAM allocation (handles fragmented heaps or unaligned offsets).
@@ -701,25 +749,42 @@ static int load_model(const char *path, Model *m) {
 }
 
 static void free_run_state(RunState *s) {
-    free(s->x);
-    free(s->xb);
-    free(s->xb2);
-    free(s->hb);
-    free(s->hb2);
-    free(s->xq.q);
-    free(s->xq.s);
-    free(s->xq.sum8);
-    free(s->q);
-    free(s->k);
-    free(s->v);
-    free(s->att);
-    free(s->logits);
-    free(s->key_cache);
-    free(s->key_scales);
-    free(s->value_cache);
-    free(s->value_scales);
-    free(s->rope_cos);
-    free(s->rope_sin);
+    aligned32_free(s->x);
+    aligned32_free(s->xb);
+    aligned32_free(s->xb2);
+    aligned32_free(s->hb);
+    aligned32_free(s->hb2);
+    aligned32_free(s->xq.q);
+    aligned32_free(s->xq.q16);
+    aligned32_free(s->xq.s);
+    aligned32_free(s->xq.sum8);
+    aligned32_free(s->q);
+    aligned32_free(s->k);
+    aligned32_free(s->v);
+    aligned32_free(s->att);
+    aligned32_free(s->logits);
+
+    aligned32_free(s->x2);
+    aligned32_free(s->xb_b2);
+    aligned32_free(s->xb2_b2);
+    aligned32_free(s->hb_b2);
+    aligned32_free(s->hb2_b2);
+    aligned32_free(s->xq2.q);
+    aligned32_free(s->xq2.q16);
+    aligned32_free(s->xq2.s);
+    aligned32_free(s->xq2.sum8);
+    aligned32_free(s->q2);
+    aligned32_free(s->k2);
+    aligned32_free(s->v2);
+    aligned32_free(s->att2);
+    aligned32_free(s->logits2);
+
+    aligned32_free(s->key_cache);
+    aligned32_free(s->key_scales);
+    aligned32_free(s->value_cache);
+    aligned32_free(s->value_scales);
+    aligned32_free(s->rope_cos);
+    aligned32_free(s->rope_sin);
     memset(s, 0, sizeof(*s));
 }
 
@@ -734,33 +799,57 @@ static int alloc_run_state(RunState *s, const Q8Header *p) {
     size_t kv_scale_elems = (size_t)p->n_layers * (size_t)p->seq_len;
     size_t rope_elems = (size_t)p->seq_len * (size_t)(head_size / 2);
 
-    s->x           = (float *)calloc((size_t)dim, sizeof(float));
-    s->xb          = (float *)calloc((size_t)dim, sizeof(float));
-    s->xb2         = (float *)calloc((size_t)dim, sizeof(float));
-    s->hb          = (float *)calloc((size_t)hidden_dim, sizeof(float));
-    s->hb2         = (float *)calloc((size_t)hidden_dim, sizeof(float));
-    s->xq.q        = (int8_t *)calloc((size_t)max_vec, sizeof(int8_t));
-    s->xq.s        = (int32_t *)calloc((size_t)(max_vec / Q8_GROUP_SIZE), sizeof(int32_t));
-    s->xq.sum8     = (int32_t *)calloc((size_t)(max_vec / Q8_GROUP_SIZE), sizeof(int32_t));
-    s->q           = (float *)calloc((size_t)dim, sizeof(float));
-    s->k           = (float *)calloc((size_t)kv_dim, sizeof(float));
-    s->v           = (float *)calloc((size_t)kv_dim, sizeof(float));
-    s->att         = (float *)calloc((size_t)p->n_heads * (size_t)p->seq_len, sizeof(float));
-    s->logits      = (float *)calloc((size_t)p->vocab_size, sizeof(float));
-    s->key_cache   = (int8_t *)calloc(kv_cache_elems, sizeof(int8_t));
-    s->key_scales  = (float *)calloc(kv_scale_elems, sizeof(float));
-    s->value_cache = (int8_t *)calloc(kv_cache_elems, sizeof(int8_t));
-    s->value_scales= (float *)calloc(kv_scale_elems, sizeof(float));
-    s->rope_cos    = (float *)malloc(rope_elems * sizeof(float));
-    s->rope_sin    = (float *)malloc(rope_elems * sizeof(float));
+    s->x           = (float *)aligned32_calloc((size_t)dim, sizeof(float));
+    s->xb          = (float *)aligned32_calloc((size_t)dim, sizeof(float));
+    s->xb2         = (float *)aligned32_calloc((size_t)dim, sizeof(float));
+    s->hb          = (float *)aligned32_calloc((size_t)hidden_dim, sizeof(float));
+    s->hb2         = (float *)aligned32_calloc((size_t)hidden_dim, sizeof(float));
+    s->xq.q        = (int8_t *)aligned32_calloc((size_t)max_vec, sizeof(int8_t));
+    s->xq.q16      = (int16_t *)aligned32_calloc((size_t)max_vec, sizeof(int16_t));
+    s->xq.s        = (int32_t *)aligned32_calloc((size_t)(max_vec / Q8_GROUP_SIZE), sizeof(int32_t));
+    s->xq.sum8     = (int32_t *)aligned32_calloc((size_t)(max_vec / Q8_GROUP_SIZE), sizeof(int32_t));
+    s->q           = (float *)aligned32_calloc((size_t)dim, sizeof(float));
+    s->k           = (float *)aligned32_calloc((size_t)kv_dim, sizeof(float));
+    s->v           = (float *)aligned32_calloc((size_t)kv_dim, sizeof(float));
+    s->att         = (float *)aligned32_calloc((size_t)p->n_heads * (size_t)p->seq_len, sizeof(float));
+    s->logits      = (float *)aligned32_calloc((size_t)p->vocab_size, sizeof(float));
+
+    s->x2          = (float *)aligned32_calloc((size_t)dim, sizeof(float));
+    s->xb_b2       = (float *)aligned32_calloc((size_t)dim, sizeof(float));
+    s->xb2_b2      = (float *)aligned32_calloc((size_t)dim, sizeof(float));
+    s->hb_b2       = (float *)aligned32_calloc((size_t)hidden_dim, sizeof(float));
+    s->hb2_b2      = (float *)aligned32_calloc((size_t)hidden_dim, sizeof(float));
+    s->xq2.q       = (int8_t *)aligned32_calloc((size_t)max_vec, sizeof(int8_t));
+    s->xq2.q16     = (int16_t *)aligned32_calloc((size_t)max_vec, sizeof(int16_t));
+    s->xq2.s       = (int32_t *)aligned32_calloc((size_t)(max_vec / Q8_GROUP_SIZE), sizeof(int32_t));
+    s->xq2.sum8    = (int32_t *)aligned32_calloc((size_t)(max_vec / Q8_GROUP_SIZE), sizeof(int32_t));
+    s->q2          = (float *)aligned32_calloc((size_t)dim, sizeof(float));
+    s->k2          = (float *)aligned32_calloc((size_t)kv_dim, sizeof(float));
+    s->v2          = (float *)aligned32_calloc((size_t)kv_dim, sizeof(float));
+    s->att2        = (float *)aligned32_calloc((size_t)p->n_heads * (size_t)p->seq_len, sizeof(float));
+    s->logits2     = (float *)aligned32_calloc((size_t)p->vocab_size, sizeof(float));
+
+    s->key_cache   = (int8_t *)aligned32_calloc(kv_cache_elems, sizeof(int8_t));
+    s->key_scales  = (float *)aligned32_calloc(kv_scale_elems, sizeof(float));
+    s->value_cache = (int8_t *)aligned32_calloc(kv_cache_elems, sizeof(int8_t));
+    s->value_scales= (float *)aligned32_calloc(kv_scale_elems, sizeof(float));
+    s->rope_cos    = (float *)aligned32_alloc(rope_elems * sizeof(float));
+    s->rope_sin    = (float *)aligned32_alloc(rope_elems * sizeof(float));
 
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 ||
-        !s->xq.q || !s->xq.s || !s->xq.sum8 || !s->q || !s->k || !s->v ||
-        !s->att || !s->logits || !s->key_cache || !s->key_scales ||
-        !s->value_cache || !s->value_scales || !s->rope_cos || !s->rope_sin) {
+        !s->xq.q || !s->xq.q16 || !s->xq.s || !s->xq.sum8 ||
+        !s->q || !s->k || !s->v || !s->att || !s->logits ||
+        !s->x2 || !s->xb_b2 || !s->xb2_b2 || !s->hb_b2 || !s->hb2_b2 ||
+        !s->xq2.q || !s->xq2.q16 || !s->xq2.s || !s->xq2.sum8 ||
+        !s->q2 || !s->k2 || !s->v2 || !s->att2 || !s->logits2 ||
+        !s->key_cache || !s->key_scales || !s->value_cache || !s->value_scales ||
+        !s->rope_cos || !s->rope_sin) {
         free_run_state(s);
         return 0;
     }
+
+    s->inv_sqrt_head = 1.0f / sqrtf((float)head_size);
+    s->inv_dim       = 1.0f / (float)dim;
 
     /* Precompute RoPE cos/sin lookup tables once at startup. */
     int half = head_size / 2;
@@ -797,6 +886,7 @@ static void reset_kv_cache(RunState *s, const Q8Header *p) {
     if (s->value_cache)  memset(s->value_cache, 0, kv_cache_elems * sizeof(int8_t));
     if (s->value_scales) memset(s->value_scales, 0, kv_scale_elems * sizeof(float));
     if (s->att)          memset(s->att, 0, att_elems * sizeof(float));
+    if (s->att2)         memset(s->att2, 0, att_elems * sizeof(float));
 }
 
 /* =========================================================================
@@ -899,11 +989,13 @@ static inline void dequantize_row(float *out, const Q8Tensor *w, int row, int di
     }
 }
 
-static void quantize_vec_q8(const float *x, Q8Vec *out, int n) {
+static void quantize_vec_q8(const float * __restrict x, Q8Vec * __restrict out, int n) {
     int n_blocks = n / Q8_GROUP_SIZE;
+    int16_t * __restrict qb16_base = out->q16;
     for (int b = 0; b < n_blocks; b++) {
-        const float *xb = x + b * Q8_GROUP_SIZE;
-        int8_t *qb = out->q + b * Q8_GROUP_SIZE;
+        const float * __restrict xb = x + b * Q8_GROUP_SIZE;
+        int8_t * __restrict qb = out->q + b * Q8_GROUP_SIZE;
+        int16_t * __restrict qb16 = qb16_base ? (qb16_base + b * Q8_GROUP_SIZE) : NULL;
         float x_max = 0.0f;
         for (int i = 0; i < Q8_GROUP_SIZE; i++) {
             float av = fabsf(xb[i]);
@@ -915,6 +1007,7 @@ static void quantize_vec_q8(const float *x, Q8Vec *out, int n) {
             out->s[b] = 0;
             if (out->sum8) out->sum8[b] = 0;
             memset(qb, 0, Q8_GROUP_SIZE);
+            if (qb16) memset(qb16, 0, Q8_GROUP_SIZE * sizeof(int16_t));
             continue;
         }
         int32_t s_q16 = (int32_t)(x_max * 65536.0f + 0.5f);
@@ -931,6 +1024,7 @@ static void quantize_vec_q8(const float *x, Q8Vec *out, int n) {
             if (qv > 127) qv = 127;
             if (qv < -127) qv = -127;
             qb[i] = (int8_t)qv;
+            if (qb16) qb16[i] = (int16_t)qv;
             sum_q += qv;
         }
         if (out->sum8) {
@@ -1116,46 +1210,58 @@ static void matmul_q8(float * __restrict out,
 }
 
 /*
- * Zero-spill ARMv5TE DSP Q4_0 signed nibble dot-product kernels.
- * Computes sum((u_i - 8) * x_i) = sum(u_i * x_i) - 8 * sum(x_i), seeded with
- * acc = -x_sum8 so zero inner-loop offset subtraction is required.
+ * Zero-spill ARMv5TE DSP Q4_0 signed nibble dot-product kernels (v2.2).
+ * Computes sum((u_i - 8) * x_i) = sum(u_i * x_i) - 8 * sum(x_i) seeded with
+ * acc = -x_sum8. Processes 4 weights per loop iteration using 16-bit halfword
+ * nibble loads (ldrh) + 32-bit packed INT16 activation loads (ldr) and
+ * SMLABB / SMLABT instructions (11 registers in 2-row mode, 0 stack spills).
  */
 static inline void dot32_2row_q4(const uint8_t *qs0, const uint8_t *qs1,
-                                 const int8_t **xb_p, int32_t x_sum8,
+                                 const int16_t *xb, int32_t x_sum8,
                                  int32_t *out0, int32_t *out1) {
 #if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
-    const int8_t *xb = *xb_p;
     int32_t acc0 = -x_sum8;
     int32_t acc1 = -x_sum8;
-    int32_t cnt = 16; /* 16 packed bytes * 2 nibbles = 32 elements per row */
-    int32_t x0, x1, b0, b1;
+    int32_t cnt = 8; /* 8 iterations * 4 elements = 32 elements per row */
+    int32_t xp0, xp1, b0, b1, tmp;
     __asm__ volatile (
         "1:\n\t"
-        "ldrsb %[x0], [%[xb]], #1\n\t"
-        "ldrb  %[b0], [%[qs0]], #1\n\t"
-        "ldrb  %[b1], [%[qs1]], #1\n\t"
-        "and   %[x1], %[b0], #15\n\t"
-        "mov   %[b0], %[b0], lsr #4\n\t"
-        "smlabb %[acc0], %[x1], %[x0], %[acc0]\n\t"
-        "and   %[x1], %[b1], #15\n\t"
-        "mov   %[b1], %[b1], lsr #4\n\t"
-        "smlabb %[acc1], %[x1], %[x0], %[acc1]\n\t"
-        "ldrsb %[x1], [%[xb]], #1\n\t"
-        "subs  %[cnt], %[cnt], #1\n\t"
-        "smlabb %[acc0], %[b0], %[x1], %[acc0]\n\t"
-        "smlabb %[acc1], %[b1], %[x1], %[acc1]\n\t"
-        "bne 1b\n\t"
+        "ldrh   %[b0], [%[qs0]], #2\n\t"
+        "ldr    %[xp0], [%[xb]], #4\n\t"
+        "ldrh   %[b1], [%[qs1]], #2\n\t"
+        "ldr    %[xp1], [%[xb]], #4\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabb %[acc0], %[tmp], %[xp0], %[acc0]\n\t"
+        "and    %[tmp], %[b1], #15\n\t"
+        "mov    %[b1], %[b1], lsr #4\n\t"
+        "smlabb %[acc1], %[tmp], %[xp0], %[acc1]\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabt %[acc0], %[tmp], %[xp0], %[acc0]\n\t"
+        "and    %[tmp], %[b1], #15\n\t"
+        "mov    %[b1], %[b1], lsr #4\n\t"
+        "smlabt %[acc1], %[tmp], %[xp0], %[acc1]\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabb %[acc0], %[tmp], %[xp1], %[acc0]\n\t"
+        "and    %[tmp], %[b1], #15\n\t"
+        "mov    %[b1], %[b1], lsr #4\n\t"
+        "smlabb %[acc1], %[tmp], %[xp1], %[acc1]\n\t"
+        "smlabt %[acc0], %[b0], %[xp1], %[acc0]\n\t"
+        "subs   %[cnt], %[cnt], #1\n\t"
+        "smlabt %[acc1], %[b1], %[xp1], %[acc1]\n\t"
+        "bne    1b\n\t"
         : [qs0] "+r" (qs0), [qs1] "+r" (qs1), [xb] "+r" (xb),
           [acc0] "+r" (acc0), [acc1] "+r" (acc1), [cnt] "+r" (cnt),
-          [x0] "=&r" (x0), [x1] "=&r" (x1), [b0] "=&r" (b0), [b1] "=&r" (b1)
+          [xp0] "=&r" (xp0), [xp1] "=&r" (xp1),
+          [b0] "=&r" (b0), [b1] "=&r" (b1), [tmp] "=&r" (tmp)
         :
         : "cc", "memory"
     );
-    *xb_p = xb;
     *out0 = acc0;
     *out1 = acc1;
 #else
-    const int8_t *xb = *xb_p;
     int32_t acc0 = -x_sum8;
     int32_t acc1 = -x_sum8;
     for (int j = 0; j < 16; j++) {
@@ -1166,57 +1272,117 @@ static inline void dot32_2row_q4(const uint8_t *qs0, const uint8_t *qs1,
         acc0 += (int32_t)(p0 & 0x0Fu) * x0 + (int32_t)(p0 >> 4) * x1;
         acc1 += (int32_t)(p1 & 0x0Fu) * x0 + (int32_t)(p1 >> 4) * x1;
     }
-    *xb_p = xb + Q4_GROUP_SIZE;
     *out0 = acc0;
     *out1 = acc1;
 #endif
 }
 
-static inline int32_t dot32_1row_q4(const uint8_t *qs, const int8_t **xb_p,
+static inline int32_t dot32_1row_q4(const uint8_t *qs, const int16_t *xb,
                                     int32_t x_sum8) {
 #if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
-    const int8_t *xb = *xb_p;
     int32_t acc = -x_sum8;
-    int32_t cnt = 16;
-    int32_t x0, x1, b0;
+    int32_t cnt = 8;
+    int32_t xp0, xp1, b0, tmp;
     __asm__ volatile (
         "1:\n\t"
-        "ldrb  %[b0], [%[qs]], #1\n\t"
-        "ldrsb %[x0], [%[xb]], #1\n\t"
-        "and   %[x1], %[b0], #15\n\t"
-        "mov   %[b0], %[b0], lsr #4\n\t"
-        "smlabb %[acc], %[x1], %[x0], %[acc]\n\t"
-        "ldrsb %[x1], [%[xb]], #1\n\t"
-        "subs  %[cnt], %[cnt], #1\n\t"
-        "smlabb %[acc], %[b0], %[x1], %[acc]\n\t"
-        "bne 1b\n\t"
+        "ldrh   %[b0], [%[qs]], #2\n\t"
+        "ldr    %[xp0], [%[xb]], #4\n\t"
+        "ldr    %[xp1], [%[xb]], #4\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabb %[acc], %[tmp], %[xp0], %[acc]\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabt %[acc], %[tmp], %[xp0], %[acc]\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabb %[acc], %[tmp], %[xp1], %[acc]\n\t"
+        "subs   %[cnt], %[cnt], #1\n\t"
+        "smlabt %[acc], %[b0], %[xp1], %[acc]\n\t"
+        "bne    1b\n\t"
         : [qs] "+r" (qs), [xb] "+r" (xb),
           [acc] "+r" (acc), [cnt] "+r" (cnt),
-          [x0] "=&r" (x0), [x1] "=&r" (x1), [b0] "=&r" (b0)
+          [xp0] "=&r" (xp0), [xp1] "=&r" (xp1),
+          [b0] "=&r" (b0), [tmp] "=&r" (tmp)
         :
         : "cc", "memory"
     );
-    *xb_p = xb;
     return acc;
 #else
-    const int8_t *xb = *xb_p;
     int32_t acc = -x_sum8;
     for (int j = 0; j < 16; j++) {
         uint8_t p = qs[j];
         acc += (int32_t)(p & 0x0Fu) * (int32_t)xb[2 * j] +
                (int32_t)(p >> 4) * (int32_t)xb[2 * j + 1];
     }
-    *xb_p = xb + Q4_GROUP_SIZE;
     return acc;
+#endif
+}
+
+/*
+ * 1 weight row x 2 input vectors (batch-2 weight reuse): reads each 32-element
+ * Q4Block from SDRAM once for two activation vectors simultaneously (10 regs).
+ */
+static inline void dot32_1row_2vec_q4(const uint8_t *qs,
+                                      const int16_t *xb0, const int16_t *xb1,
+                                      int32_t x0_sum8, int32_t x1_sum8,
+                                      int32_t *out0, int32_t *out1) {
+#if (defined(__ARM_ARCH_5TE__) || defined(__ARM_FEATURE_DSP)) && !defined(__thumb__)
+    int32_t acc0 = -x0_sum8;
+    int32_t acc1 = -x1_sum8;
+    int32_t cnt = 8;
+    int32_t xp0, xp1, b0, tmp;
+    __asm__ volatile (
+        "1:\n\t"
+        "ldrh   %[b0], [%[qs]], #2\n\t"
+        "ldr    %[xp0], [%[xb0]], #4\n\t"
+        "ldr    %[xp1], [%[xb1]], #4\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabb %[acc0], %[tmp], %[xp0], %[acc0]\n\t"
+        "smlabb %[acc1], %[tmp], %[xp1], %[acc1]\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabt %[acc0], %[tmp], %[xp0], %[acc0]\n\t"
+        "smlabt %[acc1], %[tmp], %[xp1], %[acc1]\n\t"
+        "ldr    %[xp0], [%[xb0]], #4\n\t"
+        "ldr    %[xp1], [%[xb1]], #4\n\t"
+        "and    %[tmp], %[b0], #15\n\t"
+        "mov    %[b0], %[b0], lsr #4\n\t"
+        "smlabb %[acc0], %[tmp], %[xp0], %[acc0]\n\t"
+        "smlabb %[acc1], %[tmp], %[xp1], %[acc1]\n\t"
+        "subs   %[cnt], %[cnt], #1\n\t"
+        "smlabt %[acc0], %[b0], %[xp0], %[acc0]\n\t"
+        "smlabt %[acc1], %[b0], %[xp1], %[acc1]\n\t"
+        "bne    1b\n\t"
+        : [qs] "+r" (qs), [xb0] "+r" (xb0), [xb1] "+r" (xb1),
+          [acc0] "+r" (acc0), [acc1] "+r" (acc1), [cnt] "+r" (cnt),
+          [xp0] "=&r" (xp0), [xp1] "=&r" (xp1),
+          [b0] "=&r" (b0), [tmp] "=&r" (tmp)
+        :
+        : "cc", "memory"
+    );
+    *out0 = acc0;
+    *out1 = acc1;
+#else
+    int32_t acc0 = -x0_sum8;
+    int32_t acc1 = -x1_sum8;
+    for (int j = 0; j < 16; j++) {
+        uint8_t p = qs[j];
+        int32_t lo = (int32_t)(p & 0x0Fu);
+        int32_t hi = (int32_t)(p >> 4);
+        acc0 += lo * (int32_t)xb0[2 * j] + hi * (int32_t)xb0[2 * j + 1];
+        acc1 += lo * (int32_t)xb1[2 * j] + hi * (int32_t)xb1[2 * j + 1];
+    }
+    *out0 = acc0;
+    *out1 = acc1;
 #endif
 }
 
 /*
  * Matrix-vector product for NSQ4 (Q4_0) weights: out[d] = W_q4[d, n] * x_q8[n].
  * Uses 2-row tiling over unsigned nibbles u in [0..15] with precomputed
- * x_sum8 = 8 * sum(x_q8[0..31]) to remove the -8 zero-point offset in one
- * accumulator seed, then multiplies block scales in Q8.24 * Q16.16 >> 16
- * and converts to float once per output row.
+ * x_sum8 = 8 * sum(x_q8[0..31]) and pre-widened int16_t activations in L1 D-cache.
  */
 __attribute__((noinline))
 static void matmul_q4(float * __restrict out,
@@ -1224,7 +1390,7 @@ static void matmul_q4(float * __restrict out,
                       const Q8Tensor * __restrict w,
                       int n, int d) {
     const int n_blocks = n / Q4_GROUP_SIZE;
-    const int8_t * __restrict xq_base = x->q;
+    const int16_t * __restrict xq16_base = x->q16;
     const int32_t * __restrict xs = x->s;
     const int32_t * __restrict x_sum8 = x->sum8;
     const float post_scale = 1.0f / (127.0f * 16777216.0f);
@@ -1233,20 +1399,24 @@ static void matmul_q4(float * __restrict out,
     for (; r + 1 < d; r += 2) {
         const Q4Block *wb0 = w->q4 + (size_t)r * (size_t)n_blocks;
         const Q4Block *wb1 = wb0 + (size_t)n_blocks;
-        const int8_t *xb = xq_base;
         int64_t acc0_q24 = 0;
         int64_t acc1_q24 = 0;
 
         for (int b = 0; b < n_blocks; b++) {
+            int32_t xsb = xs[b];
+            if (xsb == 0) {
+                continue;
+            }
             int32_t idot0 = 0;
             int32_t idot1 = 0;
-            dot32_2row_q4(wb0[b].qs, wb1[b].qs, &xb, x_sum8[b], &idot0, &idot1);
+            dot32_2row_q4(wb0[b].qs, wb1[b].qs,
+                          xq16_base + b * Q4_GROUP_SIZE, x_sum8[b],
+                          &idot0, &idot1);
 
-            int64_t xsb = (int64_t)xs[b];
-            int64_t bs0 = ((int64_t)fp16_to_q24(wb0[b].d) * xsb) >> 16;
-            int64_t bs1 = ((int64_t)fp16_to_q24(wb1[b].d) * xsb) >> 16;
-            acc0_q24 += (int64_t)idot0 * bs0;
-            acc1_q24 += (int64_t)idot1 * bs1;
+            int32_t bs0 = (int32_t)(((int64_t)fp16_to_q24(wb0[b].d) * (int64_t)xsb) >> 16);
+            int32_t bs1 = (int32_t)(((int64_t)fp16_to_q24(wb1[b].d) * (int64_t)xsb) >> 16);
+            acc0_q24 += (int64_t)idot0 * (int64_t)bs0;
+            acc1_q24 += (int64_t)idot1 * (int64_t)bs1;
         }
 
         out[r]     = (float)acc0_q24 * post_scale;
@@ -1255,16 +1425,66 @@ static void matmul_q4(float * __restrict out,
 
     for (; r < d; r++) {
         const Q4Block *wb = w->q4 + (size_t)r * (size_t)n_blocks;
-        const int8_t *xb = xq_base;
         int64_t acc_q24 = 0;
 
         for (int b = 0; b < n_blocks; b++) {
-            int32_t idot = dot32_1row_q4(wb[b].qs, &xb, x_sum8[b]);
-            int64_t bs = ((int64_t)fp16_to_q24(wb[b].d) * (int64_t)xs[b]) >> 16;
-            acc_q24 += (int64_t)idot * bs;
+            int32_t xsb = xs[b];
+            if (xsb == 0) {
+                continue;
+            }
+            int32_t idot = dot32_1row_q4(wb[b].qs,
+                                         xq16_base + b * Q4_GROUP_SIZE, x_sum8[b]);
+            int32_t bs = (int32_t)(((int64_t)fp16_to_q24(wb[b].d) * (int64_t)xsb) >> 16);
+            acc_q24 += (int64_t)idot * (int64_t)bs;
         }
 
         out[r] = (float)acc_q24 * post_scale;
+    }
+}
+
+__attribute__((noinline))
+static void matmul_q4_batch2(float * __restrict out0,
+                             float * __restrict out1,
+                             const Q8Vec * __restrict x0,
+                             const Q8Vec * __restrict x1,
+                             const Q8Tensor * __restrict w,
+                             int n, int d) {
+    const int n_blocks = n / Q4_GROUP_SIZE;
+    const int16_t * __restrict xq0_base = x0->q16;
+    const int16_t * __restrict xq1_base = x1->q16;
+    const int32_t * __restrict xs0 = x0->s;
+    const int32_t * __restrict xs1 = x1->s;
+    const int32_t * __restrict x0_sum8 = x0->sum8;
+    const int32_t * __restrict x1_sum8 = x1->sum8;
+    const float post_scale = 1.0f / (127.0f * 16777216.0f);
+
+    for (int r = 0; r < d; r++) {
+        const Q4Block *wb = w->q4 + (size_t)r * (size_t)n_blocks;
+        int64_t acc0_q24 = 0;
+        int64_t acc1_q24 = 0;
+
+        for (int b = 0; b < n_blocks; b++) {
+            int32_t xs0b = xs0[b];
+            int32_t xs1b = xs1[b];
+            if (xs0b == 0 && xs1b == 0) {
+                continue;
+            }
+            int32_t idot0 = 0, idot1 = 0;
+            dot32_1row_2vec_q4(wb[b].qs,
+                               xq0_base + b * Q4_GROUP_SIZE,
+                               xq1_base + b * Q4_GROUP_SIZE,
+                               x0_sum8[b], x1_sum8[b],
+                               &idot0, &idot1);
+
+            int64_t dq24 = (int64_t)fp16_to_q24(wb[b].d);
+            int32_t bs0 = (int32_t)((dq24 * (int64_t)xs0b) >> 16);
+            int32_t bs1 = (int32_t)((dq24 * (int64_t)xs1b) >> 16);
+            acc0_q24 += (int64_t)idot0 * (int64_t)bs0;
+            acc1_q24 += (int64_t)idot1 * (int64_t)bs1;
+        }
+
+        out0[r] = (float)acc0_q24 * post_scale;
+        out1[r] = (float)acc1_q24 * post_scale;
     }
 }
 
@@ -1279,16 +1499,31 @@ static inline void matmul_quant(float * __restrict out,
     }
 }
 
+static inline void matmul_quant_batch2(float * __restrict out0,
+                                       float * __restrict out1,
+                                       const Q8Vec * __restrict x0,
+                                       const Q8Vec * __restrict x1,
+                                       const Q8Tensor * __restrict w,
+                                       int n, int d) {
+    if (w->is_q4) {
+        matmul_q4_batch2(out0, out1, x0, x1, w, n, d);
+    } else {
+        matmul_q8(out0, x0, w, n, d);
+        matmul_q8(out1, x1, w, n, d);
+    }
+}
+
 /* =========================================================================
  * Scalar Layer Ops (RMSNorm, Softmax, INT8 KV Cache, Forward Pass)
  * ========================================================================= */
 
-static void rmsnorm(float *o, const float *x, const float *weight, int size) {
+static void rmsnorm_scaled(float *o, const float *x,
+                           const float * __restrict weight, int size, float inv_size) {
     float ss = 0.0f;
     for (int j = 0; j < size; j++) {
         ss += x[j] * x[j];
     }
-    ss /= (float)size;
+    ss *= inv_size;
     ss += 1e-5f;
     ss = 1.0f / sqrtf(ss);
     for (int j = 0; j < size; j++) {
@@ -1345,7 +1580,8 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
     int half_head = head_size / 2;
     int kv_dim = (dim * p->n_kv_heads) / p->n_heads;
     int kv_mul = p->n_heads / p->n_kv_heads;
-    const float inv_sqrt_head = 1.0f / sqrtf((float)head_size);
+    const float inv_sqrt_head = s->inv_sqrt_head;
+    const float inv_dim = s->inv_dim;
 
     /* Embed input token directly from Q4 or Q8 embedding table. */
     dequantize_row(s->x, &m->token_emb, token, dim);
@@ -1365,7 +1601,7 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         }
 
         /* Attention RMSNorm */
-        rmsnorm(s->xb, s->x, lw->rms_att, dim);
+        rmsnorm_scaled(s->xb, s->x, lw->rms_att, dim, inv_dim);
         quantize_vec_q8(s->xb, &s->xq, dim);
 
         /* Q, K, V projections */
@@ -1435,7 +1671,7 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         }
 
         /* FFN RMSNorm */
-        rmsnorm(s->xb, s->x, lw->rms_ffn, dim);
+        rmsnorm_scaled(s->xb, s->x, lw->rms_ffn, dim, inv_dim);
         quantize_vec_q8(s->xb, &s->xq, dim);
 
         /* SwiGLU FFN: w2(silu(w1(x)) * w3(x)) */
@@ -1455,10 +1691,187 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
     }
 
     /* Final RMSNorm & classifier logits */
-    rmsnorm(s->x, s->x, m->rms_final, dim);
+    rmsnorm_scaled(s->x, s->x, m->rms_final, dim, inv_dim);
     quantize_vec_q8(s->x, &s->xq, dim);
     matmul_quant(s->logits, &s->xq, m->wcls, dim, p->vocab_size);
     return s->logits;
+}
+
+/*
+ * Run a causal 2-token batched forward pass at positions `pos` and `pos + 1`.
+ * Reads every Q4Block weight matrix once across both tokens (cutting SDRAM
+ * weight traffic by ~2x for batched prefill and speculative verification),
+ * producing outputs bit-for-bit identical to two sequential forward() calls.
+ */
+static void forward_batch2(Model *m, RunState *s, int tok0, int tok1, int pos) {
+    Q8Header *p = &m->cfg;
+    int dim = p->dim;
+    int hidden_dim = p->hidden_dim;
+    int head_size = dim / p->n_heads;
+    int half_head = head_size / 2;
+    int kv_dim = (dim * p->n_kv_heads) / p->n_heads;
+    int kv_mul = p->n_heads / p->n_kv_heads;
+    const float inv_sqrt_head = s->inv_sqrt_head;
+    const float inv_dim = s->inv_dim;
+
+    dequantize_row(s->x,  &m->token_emb, tok0, dim);
+    dequantize_row(s->x2, &m->token_emb, tok1, dim);
+
+    const float *rope_cos0 = s->rope_cos + (size_t)pos * (size_t)half_head;
+    const float *rope_sin0 = s->rope_sin + (size_t)pos * (size_t)half_head;
+    const float *rope_cos1 = rope_cos0 + (size_t)half_head;
+    const float *rope_sin1 = rope_sin0 + (size_t)half_head;
+
+    for (int l = 0; l < p->n_layers; l++) {
+        LayerWeights *lw;
+        if (m->load_mode == LOAD_MODE_STREAMING) {
+            if (!load_stream_layer(m, l)) {
+                return;
+            }
+            lw = &m->layers[0];
+        } else {
+            lw = &m->layers[l];
+        }
+
+        rmsnorm_scaled(s->xb,    s->x,  lw->rms_att, dim, inv_dim);
+        rmsnorm_scaled(s->xb_b2, s->x2, lw->rms_att, dim, inv_dim);
+        quantize_vec_q8(s->xb,    &s->xq,  dim);
+        quantize_vec_q8(s->xb_b2, &s->xq2, dim);
+
+        matmul_quant_batch2(s->q, s->q2, &s->xq, &s->xq2, &lw->wq, dim, dim);
+        matmul_quant_batch2(s->k, s->k2, &s->xq, &s->xq2, &lw->wk, dim, kv_dim);
+        matmul_quant_batch2(s->v, s->v2, &s->xq, &s->xq2, &lw->wv, dim, kv_dim);
+
+        for (int i = 0; i < dim; i += 2) {
+            int head_dim = (i % head_size) >> 1;
+            float c0 = rope_cos0[head_dim], s0 = rope_sin0[head_dim];
+            float c1 = rope_cos1[head_dim], s1 = rope_sin1[head_dim];
+            float q0a = s->q[i], q0b = s->q[i + 1];
+            s->q[i]     = q0a * c0 - q0b * s0;
+            s->q[i + 1] = q0a * s0 + q0b * c0;
+            float q1a = s->q2[i], q1b = s->q2[i + 1];
+            s->q2[i]     = q1a * c1 - q1b * s1;
+            s->q2[i + 1] = q1a * s1 + q1b * c1;
+            if (i < kv_dim) {
+                float k0a = s->k[i], k0b = s->k[i + 1];
+                s->k[i]     = k0a * c0 - k0b * s0;
+                s->k[i + 1] = k0a * s0 + k0b * c0;
+                float k1a = s->k2[i], k1b = s->k2[i + 1];
+                s->k2[i]     = k1a * c1 - k1b * s1;
+                s->k2[i + 1] = k1a * s1 + k1b * c1;
+            }
+        }
+
+        size_t layer_cache_off = (size_t)l * (size_t)p->seq_len * (size_t)kv_dim;
+        size_t pos0_cache_off  = layer_cache_off + (size_t)pos * (size_t)kv_dim;
+        size_t pos1_cache_off  = pos0_cache_off + (size_t)kv_dim;
+        size_t scale0_idx      = (size_t)l * (size_t)p->seq_len + (size_t)pos;
+        size_t scale1_idx      = scale0_idx + 1u;
+        quantize_kv_vec(s->k,  s->key_cache   + pos0_cache_off, &s->key_scales[scale0_idx],   kv_dim);
+        quantize_kv_vec(s->v,  s->value_cache + pos0_cache_off, &s->value_scales[scale0_idx], kv_dim);
+        quantize_kv_vec(s->k2, s->key_cache   + pos1_cache_off, &s->key_scales[scale1_idx],   kv_dim);
+        quantize_kv_vec(s->v2, s->value_cache + pos1_cache_off, &s->value_scales[scale1_idx], kv_dim);
+
+        for (int h = 0; h < p->n_heads; h++) {
+            float *q0 = s->q  + h * head_size;
+            float *q1 = s->q2 + h * head_size;
+            float *att0 = s->att  + h * p->seq_len;
+            float *att1 = s->att2 + h * p->seq_len;
+            int kv_head_off = (h / kv_mul) * head_size;
+
+            for (int t = 0; t <= pos; t++) {
+                const int8_t *k_t = s->key_cache + layer_cache_off +
+                                    (size_t)t * (size_t)kv_dim + kv_head_off;
+                float k_scale = s->key_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
+                float factor = k_scale * inv_sqrt_head;
+                float sc0 = 0.0f;
+                float sc1 = 0.0f;
+                for (int i = 0; i < head_size; i++) {
+                    float kv = (float)k_t[i];
+                    sc0 += q0[i] * kv;
+                    sc1 += q1[i] * kv;
+                }
+                att0[t] = sc0 * factor;
+                att1[t] = sc1 * factor;
+            }
+            {
+                const int8_t *k_t = s->key_cache + pos1_cache_off + kv_head_off;
+                float k_scale = s->key_scales[scale1_idx];
+                float sc1 = 0.0f;
+                for (int i = 0; i < head_size; i++) {
+                    sc1 += q1[i] * (float)k_t[i];
+                }
+                att1[pos + 1] = sc1 * (k_scale * inv_sqrt_head);
+            }
+
+            softmax(att0, pos + 1);
+            softmax(att1, pos + 2);
+
+            float *xb0 = s->xb    + h * head_size;
+            float *xb1 = s->xb_b2 + h * head_size;
+            memset(xb0, 0, (size_t)head_size * sizeof(float));
+            memset(xb1, 0, (size_t)head_size * sizeof(float));
+            for (int t = 0; t <= pos; t++) {
+                const int8_t *v_t = s->value_cache + layer_cache_off +
+                                    (size_t)t * (size_t)kv_dim + kv_head_off;
+                float v_scale = s->value_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
+                float a0 = att0[t] * v_scale;
+                float a1 = att1[t] * v_scale;
+                for (int i = 0; i < head_size; i++) {
+                    float vv = (float)v_t[i];
+                    xb0[i] += a0 * vv;
+                    xb1[i] += a1 * vv;
+                }
+            }
+            {
+                const int8_t *v_t = s->value_cache + pos1_cache_off + kv_head_off;
+                float v_scale = s->value_scales[scale1_idx];
+                float a1 = att1[pos + 1] * v_scale;
+                for (int i = 0; i < head_size; i++) {
+                    xb1[i] += a1 * (float)v_t[i];
+                }
+            }
+        }
+
+        quantize_vec_q8(s->xb,    &s->xq,  dim);
+        quantize_vec_q8(s->xb_b2, &s->xq2, dim);
+        matmul_quant_batch2(s->xb2, s->xb2_b2, &s->xq, &s->xq2, &lw->wo, dim, dim);
+        for (int i = 0; i < dim; i++) {
+            s->x[i]  += s->xb2[i];
+            s->x2[i] += s->xb2_b2[i];
+        }
+
+        rmsnorm_scaled(s->xb,    s->x,  lw->rms_ffn, dim, inv_dim);
+        rmsnorm_scaled(s->xb_b2, s->x2, lw->rms_ffn, dim, inv_dim);
+        quantize_vec_q8(s->xb,    &s->xq,  dim);
+        quantize_vec_q8(s->xb_b2, &s->xq2, dim);
+
+        matmul_quant_batch2(s->hb,  s->hb_b2,  &s->xq, &s->xq2, &lw->w1, dim, hidden_dim);
+        matmul_quant_batch2(s->hb2, s->hb2_b2, &s->xq, &s->xq2, &lw->w3, dim, hidden_dim);
+        for (int i = 0; i < hidden_dim; i++) {
+            float v0 = s->hb[i];
+            v0 *= (1.0f / (1.0f + expf(-v0)));
+            s->hb[i] = v0 * s->hb2[i];
+
+            float v1 = s->hb_b2[i];
+            v1 *= (1.0f / (1.0f + expf(-v1)));
+            s->hb_b2[i] = v1 * s->hb2_b2[i];
+        }
+
+        quantize_vec_q8(s->hb,    &s->xq,  hidden_dim);
+        quantize_vec_q8(s->hb_b2, &s->xq2, hidden_dim);
+        matmul_quant_batch2(s->xb, s->xb_b2, &s->xq, &s->xq2, &lw->w2, hidden_dim, dim);
+        for (int i = 0; i < dim; i++) {
+            s->x[i]  += s->xb[i];
+            s->x2[i] += s->xb_b2[i];
+        }
+    }
+
+    rmsnorm_scaled(s->x,  s->x,  m->rms_final, dim, inv_dim);
+    rmsnorm_scaled(s->x2, s->x2, m->rms_final, dim, inv_dim);
+    quantize_vec_q8(s->x,  &s->xq,  dim);
+    quantize_vec_q8(s->x2, &s->xq2, dim);
+    matmul_quant_batch2(s->logits, s->logits2, &s->xq, &s->xq2, m->wcls, dim, p->vocab_size);
 }
 
 static int argmax(const float *v, int n) {
@@ -1496,6 +1909,8 @@ static void free_tokenizer(Tokenizer *t) {
     free(t->merge_buf);
     memset(t, 0, sizeof(*t));
 }
+
+static void build_stem_draft_table(const Tokenizer *t);
 
 static int load_tokenizer(const char *path, Tokenizer *t, int vocab_size) {
     memset(t, 0, sizeof(*t));
@@ -1578,6 +1993,7 @@ static int load_tokenizer(const char *path, Tokenizer *t, int vocab_size) {
             t->byte_to_id[0] = i;
         }
     }
+    build_stem_draft_table(t);
     return 1;
 }
 
@@ -1747,6 +2163,169 @@ static int encode_text(const Tokenizer *t, const char *text, int bos,
     }
 
     return n_tokens;
+}
+
+/* =========================================================================
+ * Static ~16 KB STEM N-Gram / Suffix Speculative Draft Table
+ * ========================================================================= */
+
+#define DRAFT_TABLE_SIZE 2048 /* 2048 * 8 B = 16,384 bytes (16 KB) */
+
+typedef struct {
+    uint16_t k0;
+    uint16_t k1;
+    uint16_t next;
+    uint8_t  hits;
+    uint8_t  valid; /* 0 = empty, 1 = active */
+} DraftEntry;
+
+typedef char draft_table_size_check[
+    (sizeof(DraftEntry) == 8 && DRAFT_TABLE_SIZE * sizeof(DraftEntry) == 16384) ? 1 : -1
+] __attribute__((unused));
+
+static DraftEntry g_draft_tbl[DRAFT_TABLE_SIZE] __attribute__((aligned(32)));
+static int g_disable_speculative = 0;
+static int g_last_spec_hits = 0;
+
+static uint32_t draft_hash(uint16_t k0, uint16_t k1) {
+    uint32_t h = ((uint32_t)k0 * 2654435761u) ^ ((uint32_t)k1 * 2246822519u);
+    return (h ^ (h >> 11)) & (DRAFT_TABLE_SIZE - 1u);
+}
+
+static void draft_insert(uint16_t k0, uint16_t k1, uint16_t next) {
+    if (k1 <= 2 || next <= 2 || k1 == USER_TAG_ID || next == USER_TAG_ID) {
+        return;
+    }
+    uint32_t idx = draft_hash(k0, k1);
+    for (uint32_t p = 0; p < 16u; p++) {
+        DraftEntry *e = &g_draft_tbl[(idx + p) & (DRAFT_TABLE_SIZE - 1u)];
+        if (!e->valid) {
+            e->k0 = k0;
+            e->k1 = k1;
+            e->next = next;
+            e->hits = 1;
+            e->valid = 1;
+            return;
+        }
+        if (e->k0 == k0 && e->k1 == k1) {
+            if (e->next == next && e->hits < 250u) {
+                e->hits++;
+            }
+            return;
+        }
+    }
+}
+
+static int stem_draft_lookup(int prev_tok, int cur_tok) {
+    if (prev_tok < 0 || cur_tok <= 2 || prev_tok > 65535 || cur_tok > 65535) {
+        return 0;
+    }
+    uint16_t k0 = (uint16_t)prev_tok;
+    uint16_t k1 = (uint16_t)cur_tok;
+    uint32_t idx = draft_hash(k0, k1);
+    for (uint32_t p = 0; p < 16u; p++) {
+        const DraftEntry *e = &g_draft_tbl[(idx + p) & (DRAFT_TABLE_SIZE - 1u)];
+        if (!e->valid) {
+            break;
+        }
+        if (e->k0 == k0 && e->k1 == k1) {
+            return (int)e->next;
+        }
+    }
+    return 0;
+}
+
+static void build_stem_draft_table(const Tokenizer *t) {
+    memset(g_draft_tbl, 0, sizeof(g_draft_tbl));
+    if (!t || !t->vocab || t->vocab_size <= 8) {
+        return;
+    }
+
+    static const char *const phrases[] = {
+        "Convert ",
+        "Convertis ",
+        " / 1000 A.",
+        " = <calc>",
+        "<cas>diff(",
+        "<cas>integrate(",
+        "<cas>solve(",
+        "<cas>factor(",
+        "<cas>expand(",
+        "<cas>abs(",
+        "<cas>angle(",
+        "<plot>",
+        "</calc>",
+        "</cas>",
+        "</plot>",
+        "By Ohm's law, ",
+        "Par la loi d'Ohm, ",
+        "I = V / R = <calc>",
+        "R = V / I = <calc>",
+        "I = U / R = <calc>",
+        "R = U / I = <calc>",
+        "Power P = V * I = <calc>",
+        "Puissance P = U * I = <calc>",
+        "Using CAS: <cas>diff(",
+        "Using CAS: <cas>integrate(",
+        "Using CAS: <cas>solve(",
+        "Using CAS: <cas>factor(",
+        "Using CAS: <cas>expand(",
+        "Par le CAS : <cas>diff(",
+        "Par le CAS : <cas>integrate(",
+        "Par le CAS : <cas>solve(",
+        "Par le CAS : <cas>factor(",
+        "Par le CAS : <cas>expand(",
+        "Polar form of ",
+        "Forme polaire de ",
+        "magnitude r = <cas>abs(",
+        "angle theta = <cas>angle(",
+        "module r = <cas>abs(",
+        "argument theta = <cas>angle(",
+        "Here is the graph of f(x) = ",
+        "Voici la courbe de f(x) = ",
+        "In free fall from rest (g = 9.81 m/s^2), ",
+        "En chute libre sans vitesse initiale (g = 9.81 m/s^2), ",
+        "With g = 9.81 m/s^2, ",
+        "Avec g = 9.81 m/s^2, ",
+        "Step 1: ",
+        "Step 2: ",
+        "Step 3: ",
+        "Etape 1 : ",
+        "Etape 2 : ",
+        "Etape 3 : ",
+        " ohm.",
+        " m/s^2"
+    };
+
+    int toks[64];
+    int n_phrases = (int)(sizeof(phrases) / sizeof(phrases[0]));
+    for (int i = 0; i < n_phrases; i++) {
+        int n = encode_text(t, phrases[i], 0, 0, toks, 64);
+        for (int j = 0; j + 2 < n; j++) {
+            if (toks[j] >= 0 && toks[j] <= 65535 &&
+                toks[j + 1] >= 0 && toks[j + 1] <= 65535 &&
+                toks[j + 2] >= 0 && toks[j + 2] <= 65535) {
+                draft_insert((uint16_t)toks[j], (uint16_t)toks[j + 1], (uint16_t)toks[j + 2]);
+            }
+        }
+    }
+    /* High-confidence <assistant> opening triggers */
+    if (t->is_chat_v12) {
+        static const char *const starters[] = {
+            "<|assistant|>Using CAS: <cas>",
+            "<|assistant|>Par le CAS : <cas>",
+            "<|assistant|>Here is the graph of f(x) = ",
+            "<|assistant|>Voici la courbe de f(x) = ",
+            "<|assistant|>Polar form of ",
+            "<|assistant|>Forme polaire de "
+        };
+        for (int i = 0; i < (int)(sizeof(starters) / sizeof(starters[0])); i++) {
+            int n = encode_text(t, starters[i], 0, 0, toks, 64);
+            for (int j = 0; j + 2 < n; j++) {
+                draft_insert((uint16_t)toks[j], (uint16_t)toks[j + 1], (uint16_t)toks[j + 2]);
+            }
+        }
+    }
 }
 
 /* =========================================================================
@@ -1973,7 +2552,7 @@ static void update_live_tok_status(UIState *ui, const NspireTimer *timer,
 static float *resolve_and_inject_tag(Model *m, RunState *s, const Tokenizer *tok,
                                      UIState *ui, int ai_idx, TagState kind,
                                      const char *expr, int *pos, int steps,
-                                     int *last_token, int *aborted) {
+                                     int *prev_token, int *last_token, int *aborted) {
     char inject_str[128];
     char norm_expr[CALC_MAX_EXPR + 32];
     ui_normalize_to_ascii(expr, norm_expr, sizeof(norm_expr));
@@ -1995,7 +2574,7 @@ static float *resolve_and_inject_tag(Model *m, RunState *s, const Tokenizer *tok
             snprintf(val_str, sizeof(val_str), "ERR");
         }
         ui_msg_add_cas(ui, ai_idx, norm_expr, val_str);
-        snprintf(inject_str, sizeof(inject_str), " = %s%s", val_str, CAS_CLOSE_TAG);
+        snprintf(inject_str, sizeof(inject_str), "%s", CAS_CLOSE_TAG);
     } else {
         if (!ui_msg_set_plot(ui, ai_idx, norm_expr)) {
             ui_msg_append_text(ui, ai_idx, " [plot err]");
@@ -2008,14 +2587,25 @@ static float *resolve_and_inject_tag(Model *m, RunState *s, const Tokenizer *tok
     int n_inj = encode_text(tok, inject_str, 0, 0, inject_tokens, 96);
     float *logits = NULL;
 
-    for (int i = 0; i < n_inj && *pos < steps; i++) {
+    for (int i = 0; i < n_inj && *pos < steps; ) {
         if (ui_check_gen_keys(ui)) {
             *aborted = 1;
             break;
         }
-        logits = forward(m, s, inject_tokens[i], *pos);
-        (*pos)++;
-        *last_token = inject_tokens[i];
+        if (!g_disable_speculative && i + 1 < n_inj && *pos + 1 < steps) {
+            forward_batch2(m, s, inject_tokens[i], inject_tokens[i + 1], *pos);
+            logits = s->logits2;
+            *prev_token = inject_tokens[i];
+            *last_token = inject_tokens[i + 1];
+            *pos += 2;
+            i += 2;
+        } else {
+            logits = forward(m, s, inject_tokens[i], *pos);
+            *prev_token = *last_token;
+            *last_token = inject_tokens[i];
+            (*pos)++;
+            i++;
+        }
     }
     return logits;
 }
@@ -2031,9 +2621,9 @@ static int handle_in_tag_piece(Model *m, RunState *s, const Tokenizer *tok,
                                size_t tail_cap, char *pending_tag,
                                size_t pending_cap, char *expr_buf,
                                size_t expr_buf_cap, size_t *expr_len,
-                               int *pos, int steps, int *token,
-                               int *gen_count, const NspireTimer *timer,
-                               int *aborted) {
+                               int *pos, int steps, int *prev_token,
+                               int *token, int *gen_count,
+                               const NspireTimer *timer, int *aborted) {
     char clean_c[128];
     sanitize_piece_ascii(piece, clean_c, sizeof(clean_c));
     size_t plen = strlen(clean_c);
@@ -2067,7 +2657,8 @@ static int handle_in_tag_piece(Model *m, RunState *s, const Tokenizer *tok,
         *close_tag = '\0';
         TagState resolved_kind = *tag_state;
         float *inj_logits = resolve_and_inject_tag(
-            m, s, tok, ui, ai_idx, resolved_kind, expr_buf, pos, steps, token, aborted);
+            m, s, tok, ui, ai_idx, resolved_kind, expr_buf, pos, steps,
+            prev_token, token, aborted);
         *tag_state = TAG_STATE_NORMAL;
         *expr_len = 0;
         expr_buf[0] = '\0';
@@ -2086,6 +2677,7 @@ static int handle_in_tag_piece(Model *m, RunState *s, const Tokenizer *tok,
             return 0;
         }
         (*gen_count)++;
+        *prev_token = *token;
         *token = after_tag;
         update_live_tok_status(ui, timer, *gen_count, 0);
         return handle_normal_piece(ui, ai_idx, after_piece, tag_state, tail_buf,
@@ -2106,17 +2698,51 @@ static int handle_in_tag_piece(Model *m, RunState *s, const Tokenizer *tok,
     return 1;
 }
 
+/* Process one newly predicted token ID and stream it cleanly to the UI/tag machine. */
+static int emit_predicted_token(Model *m, RunState *s, const Tokenizer *tok,
+                                UIState *ui, int ai_idx, int next,
+                                TagState *tag_state, char *tail_buf,
+                                size_t tail_cap, char *pending_tag,
+                                size_t pending_cap, char *calc_expr_buf,
+                                size_t calc_buf_cap, size_t *calc_len,
+                                int steps, int *prev_tok, int *cur_tok,
+                                int *gen_count, const NspireTimer *timer,
+                                int *aborted) {
+    if (is_stop_token(tok, next)) {
+        return 0;
+    }
+    const char *piece = decode_token(tok, *cur_tok, next);
+    if (is_stop_piece(piece)) {
+        return 0;
+    }
+    (*gen_count)++;
+    *prev_tok = *cur_tok;
+    *cur_tok = next;
+    update_live_tok_status(ui, timer, *gen_count, 0);
+
+    if (*tag_state == TAG_STATE_NORMAL) {
+        return handle_normal_piece(ui, ai_idx, piece, tag_state, tail_buf,
+                                   tail_cap, pending_tag, pending_cap,
+                                   calc_expr_buf, calc_buf_cap, calc_len);
+    }
+    return handle_in_tag_piece(m, s, tok, ui, ai_idx, piece, tag_state,
+                               tail_buf, tail_cap, pending_tag, pending_cap,
+                               calc_expr_buf, calc_buf_cap, calc_len,
+                               &s->kv_pos, steps, prev_tok, cur_tok,
+                               gen_count, timer, aborted);
+}
+
 /*
  * Execute one full prompt-to-answer inference turn with per-turn KV cache reset:
  *   1. Resets RunState.kv_pos = 0 and clears KV buffers for a full 256-token window.
- *   2. Appends user and streaming AI bubbles to UIState without clearing scrollback.
- *   3. Runs prefill + greedy argmax decoding, intercepting <calc>, <cas>, and <plot>
- *      blocks, re-injecting tool results into the KV cache, and guarding against
- *      nested-tag loops or ESC user aborts.
+ *   2. Uses 2-token batched prefill (forward_batch2) for prompt tokens.
+ *   3. Runs exact-greedy decoding with STEM suffix speculative verification
+ *      (forward_batch2), intercepting <calc>, <cas>, and <plot> blocks.
  */
 static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                            UIState *ui, const char *display_user, const char *prompt) {
     reset_kv_cache(s, &m->cfg);
+    g_last_spec_hits = 0;
 
     int prompt_tokens[MAX_SEQ_LEN];
     int num_prompt = encode_text(tok, prompt, 1, tok->is_chat_v12 ? 0 : 1,
@@ -2137,14 +2763,17 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     if (steps > MAX_SEQ_LEN) {
         steps = MAX_SEQ_LEN;
     }
+    if (num_prompt > steps) {
+        num_prompt = steps;
+    }
 
     NspireTimer timer;
     nspire_timer_start(&timer);
 
-    int token = prompt_tokens[0];
     s->kv_pos = 0;
     int gen_count = 0;
     int aborted = 0;
+    float *logits = NULL;
 
     TagState tag_state = TAG_STATE_NORMAL;
     char tail_buf[32] = {0};
@@ -2152,54 +2781,104 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     char calc_expr_buf[CALC_MAX_EXPR + 16] = {0};
     size_t calc_len = 0;
 
-    while (s->kv_pos < steps) {
+    /* Phase 1: Prompt prefill (2 tokens per weight sweep via forward_batch2) */
+    while (s->kv_pos < num_prompt) {
         if (ui_check_gen_keys(ui)) {
             aborted = 1;
             break;
         }
-
-        float *logits = forward(m, s, token, s->kv_pos);
-        s->kv_pos++;
-
-        int next;
-        if (s->kv_pos < num_prompt) {
-            next = prompt_tokens[s->kv_pos];
-            token = next;
-            continue;
+        if (!g_disable_speculative && s->kv_pos + 1 < num_prompt) {
+            forward_batch2(m, s, prompt_tokens[s->kv_pos], prompt_tokens[s->kv_pos + 1], s->kv_pos);
+            logits = s->logits2;
+            s->kv_pos += 2;
+        } else {
+            logits = forward(m, s, prompt_tokens[s->kv_pos], s->kv_pos);
+            s->kv_pos++;
         }
+    }
 
-        next = argmax(logits, m->cfg.vocab_size);
-        if (is_stop_token(tok, next)) {
+    int prev_tok = (num_prompt >= 2) ? prompt_tokens[num_prompt - 2] : BOS_ID;
+    int cur_tok  = prompt_tokens[num_prompt - 1];
+
+    if (!aborted && s->kv_pos < steps && logits != NULL) {
+        int first_pred = argmax(logits, m->cfg.vocab_size);
+        if (!emit_predicted_token(m, s, tok, ui, ai_idx, first_pred,
+                                  &tag_state, tail_buf, sizeof(tail_buf),
+                                  pending_tag, sizeof(pending_tag),
+                                  calc_expr_buf, sizeof(calc_expr_buf),
+                                  &calc_len, steps, &prev_tok, &cur_tok,
+                                  &gen_count, &timer, &aborted)) {
+            aborted = aborted ? 1 : 0;
+            goto done_gen;
+        }
+    }
+
+    /* Phase 2: Exact-greedy decode with STEM suffix speculative verification */
+    while (s->kv_pos < steps && !aborted) {
+        if (ui_check_gen_keys(ui)) {
+            aborted = 1;
             break;
         }
-
-        const char *piece = decode_token(tok, token, next);
-        if (is_stop_piece(piece)) {
-            break;
-        }
-        gen_count++;
-        token = next;
-        update_live_tok_status(ui, &timer, gen_count, 0);
-
-        if (tag_state == TAG_STATE_NORMAL) {
-            if (!handle_normal_piece(ui, ai_idx, piece, &tag_state, tail_buf,
-                                     sizeof(tail_buf), pending_tag,
-                                     sizeof(pending_tag), calc_expr_buf,
-                                     sizeof(calc_expr_buf), &calc_len)) {
-                break;
+        int pos = s->kv_pos;
+        int d1 = (!g_disable_speculative &&
+                  tag_state == TAG_STATE_NORMAL &&
+                  pending_tag[0] == '\0' &&
+                  pos + 1 < steps)
+                 ? stem_draft_lookup(prev_tok, cur_tok)
+                 : 0;
+        if (d1 > 0 && !is_stop_token(tok, d1)) {
+            forward_batch2(m, s, cur_tok, d1, pos);
+            s->kv_pos = pos + 1;
+            int pred1 = argmax(s->logits, m->cfg.vocab_size);
+            if (pred1 != d1) {
+                if (!emit_predicted_token(m, s, tok, ui, ai_idx, pred1,
+                                          &tag_state, tail_buf, sizeof(tail_buf),
+                                          pending_tag, sizeof(pending_tag),
+                                          calc_expr_buf, sizeof(calc_expr_buf),
+                                          &calc_len, steps, &prev_tok, &cur_tok,
+                                          &gen_count, &timer, &aborted)) {
+                    break;
+                }
+            } else {
+                int pred2 = argmax(s->logits2, m->cfg.vocab_size);
+                if (!emit_predicted_token(m, s, tok, ui, ai_idx, d1,
+                                          &tag_state, tail_buf, sizeof(tail_buf),
+                                          pending_tag, sizeof(pending_tag),
+                                          calc_expr_buf, sizeof(calc_expr_buf),
+                                          &calc_len, steps, &prev_tok, &cur_tok,
+                                          &gen_count, &timer, &aborted)) {
+                    break;
+                }
+                /* Only commit the second KV slot if emitting d1 did not alter kv_pos. */
+                if (s->kv_pos == pos + 1) {
+                    s->kv_pos = pos + 2;
+                    g_last_spec_hits++;
+                    if (!emit_predicted_token(m, s, tok, ui, ai_idx, pred2,
+                                              &tag_state, tail_buf, sizeof(tail_buf),
+                                              pending_tag, sizeof(pending_tag),
+                                              calc_expr_buf, sizeof(calc_expr_buf),
+                                              &calc_len, steps, &prev_tok, &cur_tok,
+                                              &gen_count, &timer, &aborted)) {
+                        break;
+                    }
+                }
             }
         } else {
-            if (!handle_in_tag_piece(m, s, tok, ui, ai_idx, piece, &tag_state,
-                                     tail_buf, sizeof(tail_buf), pending_tag,
-                                     sizeof(pending_tag), calc_expr_buf,
-                                     sizeof(calc_expr_buf), &calc_len,
-                                     &s->kv_pos, steps, &token, &gen_count,
-                                     &timer, &aborted)) {
+            float *lg = forward(m, s, cur_tok, pos);
+            s->kv_pos = pos + 1;
+            int pred = argmax(lg, m->cfg.vocab_size);
+            if (!emit_predicted_token(m, s, tok, ui, ai_idx, pred,
+                                      &tag_state, tail_buf, sizeof(tail_buf),
+                                      pending_tag, sizeof(pending_tag),
+                                      calc_expr_buf, sizeof(calc_expr_buf),
+                                      &calc_len, steps, &prev_tok, &cur_tok,
+                                      &gen_count, &timer, &aborted)) {
                 break;
             }
         }
     }
 
+done_gen:
     if (pending_tag[0] != '\0') {
         ui_msg_append_text(ui, ai_idx, pending_tag);
     }
@@ -2379,7 +3058,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
     char l1[64], l2[64];
     snprintf(l1, sizeof(l1), "Loading [%s] model...", lang_code(lang));
     snprintf(l2, sizeof(l2), "Arch: %s %s", BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
-    ui_draw_splash(ui, "v2.1 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
+    ui_draw_splash(ui, "v2.2 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
 
     if (!load_model(mpath, m)) {
         ui_draw_splash(ui, "ERROR", "Failed to load model binary", mpath, "Press any key to exit");
@@ -2391,7 +3070,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
              (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
              m->is_q4 ? "Q4_0" : "Q8_0");
     snprintf(l2, sizeof(l2), "Mode: %s", load_mode_name(m->load_mode));
-    ui_draw_splash(ui, "v2.1 RGB565", l1, l2, "Loading BPE tokenizer...");
+    ui_draw_splash(ui, "v2.2 RGB565", l1, l2, "Loading BPE tokenizer...");
 
     if (!load_tokenizer(tpath, tok, m->cfg.vocab_size)) {
         ui_draw_splash(ui, "ERROR", "Failed to load tokenizer.bin.tns", tpath, "Press any key to exit");
@@ -2452,7 +3131,7 @@ static void add_welcome_msg(UIState *ui, const Model *m, const Tokenizer *tok, L
              lang_code(lang), m->is_q4 ? "Q4_0" : "Q8_0",
              (long)m->cfg.dim, (long)m->cfg.n_layers,
              load_mode_name(m->load_mode),
-             tok->is_chat_v12 ? (m->is_q4 ? "v2.1" : "v1.2") : "legacy");
+             tok->is_chat_v12 ? (m->is_q4 ? "v2.2" : "v1.2") : "legacy");
     ui_add_msg(ui, 1, msg);
 }
 
@@ -2501,7 +3180,7 @@ int main(void) {
     }
 
     if (!detect_startup_language(&active_lang)) {
-        ui_draw_splash(&g_ui, "v2.1 ERROR",
+        ui_draw_splash(&g_ui, "v2.2 ERROR",
                        "No model pack found under",
                        "/documents/nspire-llm/ (or en/, fr/)",
                        "Press any key to exit");

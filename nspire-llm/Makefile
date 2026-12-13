@@ -10,7 +10,8 @@ LD        = nspire-ld
 GENZEHN   = genzehn
 MAKEPRG   = make-prg
 
-GCCFLAGS  = -Wall -Wextra -O3 -marm -mcpu=arm926ej-s -msoft-float -DNSPIRE_CX2=$(CX2)
+GCCFLAGS  = -Wall -Wextra -O3 -marm -mcpu=arm926ej-s -mtune=arm926ej-s -msoft-float -fomit-frame-pointer -funroll-loops -DNSPIRE_CX2=$(CX2)
+UIFLAGS   = -Wall -Wextra -Os -marm -mcpu=arm926ej-s -mtune=arm926ej-s -msoft-float -DNSPIRE_CX2=$(CX2)
 LDFLAGS   = -lm -Wl,--no-warn-rwx-segments
 ZEHNFLAGS = --name "$(EXE)" --uses-lcd-blit true
 
@@ -20,8 +21,11 @@ OBJS = main.o ui.o cas_bridge.o
 
 all: $(EXE).tns
 
-%.o: %.c
+main.o: main.c ui.h cas_bridge.h
 	$(GCC) $(GCCFLAGS) -c $< -o $@
+
+%.o: %.c
+	$(GCC) $(UIFLAGS) -c $< -o $@
 
 $(EXE).elf: $(OBJS)
 	$(LD) $^ -o $@ $(LDFLAGS)

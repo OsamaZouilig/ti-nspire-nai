@@ -1,6 +1,6 @@
 """
 Shared OOD-hardened Stage 2 SFT dataset builder, Stage-1 replay mixer, and
-anti-overfitting trainer loop for nAI v2.0 (EN and FR).
+Q4_0 STE-QAT trainer loop for nAI v2.2 (EN and FR).
 """
 
 from __future__ import annotations
@@ -8,10 +8,11 @@ from __future__ import annotations
 import math
 import os
 import random
+import re
 import sys
 import time
 from dataclasses import asdict
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -29,70 +30,140 @@ from math_eval import is_strict_ascii, sanitize_ascii, validate_calc_tags  # noq
 from model_v2 import LlamaModel, LlamaV2Config, build_v2_config  # noqa: E402
 
 MAX_SEQ_LEN = 256
-REPLAY_FRAC = 0.15
+MAX_SFT_TOKENS = 220
+REPLAY_FRAC = 0.20
+
+_CAS_SPAN_RE = re.compile(r"<cas>(.*?)</cas>", re.DOTALL)
+_PLOT_SPAN_RE = re.compile(r"<plot>(.*?)</plot>", re.DOTALL)
+_CAS_ALLOWED_CMDS = ("diff(", "integrate(", "solve(", "factor(", "expand(", "abs(", "angle(")
+
+
+def validate_tool_tags(text: str) -> Tuple[int, int, int, List[str]]:
+    """Validate `<calc>`, `<cas>`, and `<plot>` spans in `text`.
+
+    Returns `(n_calc, n_cas, n_plot, errors)`.
+    """
+    errors: List[str] = []
+
+    calc_checks = validate_calc_tags(text)
+    for expr, _, err in calc_checks:
+        if err != 0:
+            errors.append(f"invalid <calc> '{expr}' (err={err})")
+
+    stripped_cas = _CAS_SPAN_RE.sub("", text)
+    if "<cas>" in stripped_cas or "</cas>" in stripped_cas:
+        errors.append("unbalanced <cas> tag")
+    cas_matches = list(_CAS_SPAN_RE.finditer(text))
+    for m in cas_matches:
+        payload = m.group(1).strip()
+        if not payload or len(payload) > 88:
+            errors.append(f"invalid <cas> length '{payload}'")
+        elif not payload.startswith(_CAS_ALLOWED_CMDS):
+            errors.append(f"unsupported <cas> command '{payload}'")
+
+    stripped_plot = _PLOT_SPAN_RE.sub("", text)
+    if "<plot>" in stripped_plot or "</plot>" in stripped_plot:
+        errors.append("unbalanced <plot> tag")
+    plot_matches = list(_PLOT_SPAN_RE.finditer(text))
+    for m in plot_matches:
+        payload = m.group(1).strip()
+        if not payload or len(payload) > 68:
+            errors.append(f"invalid <plot> length '{payload}'")
+
+    return len(calc_checks), len(cas_matches), len(plot_matches), errors
+
+
+def _normalize_mode(tag_mode: Union[bool, str]) -> str:
+    if isinstance(tag_mode, bool):
+        return "calc" if tag_mode else "none"
+    return tag_mode
 
 
 def build_sft_examples(
     tok: Tokenizer,
-    pool: Sequence[Tuple[int, Callable[[random.Random], Tuple[str, str]], bool]],
+    pool: Sequence[Tuple[int, Callable[[random.Random], Tuple[str, str]], Union[bool, str]]],
     num_examples: int,
     seed: int,
 ) -> List[Tuple[List[int], List[int]]]:
-    """Generate strict-ASCII SFT pairs with `<calc>` validation and `-100` prompt loss masking."""
+    """Generate strict-ASCII <=220-token SFT pairs with tool validation and `-100` loss masking."""
     rng = random.Random(seed)
-    weighted: List[Tuple[Callable[[random.Random], Tuple[str, str]], bool]] = []
-    for weight, fn, req_calc in pool:
-        weighted.extend([(fn, req_calc)] * weight)
+    weighted: List[Tuple[Callable[[random.Random], Tuple[str, str]], str]] = []
+    for weight, fn, tag_mode in pool:
+        weighted.extend([(fn, _normalize_mode(tag_mode))] * weight)
 
     bos_id = tok.token_to_id("<bos>")
     eos_id = tok.token_to_id("<eos>")
 
     examples: List[Tuple[List[int], List[int]]] = []
-    calc_count = 0
-    for i in range(num_examples):
-        fn, req_calc = weighted[rng.randrange(len(weighted))]
-        q_raw, a_raw = fn(rng)
-        q = sanitize_ascii(q_raw)
-        a = sanitize_ascii(a_raw)
-        assert is_strict_ascii(q) and is_strict_ascii(a), f"Non-ASCII in SFT example {i}"
+    counts = {"calc": 0, "cas": 0, "plot": 0}
+    filtered_len = 0
+    chunk_size = 8192
 
-        checks = validate_calc_tags(a)
-        if req_calc:
-            assert checks and all(err == 0 for _, _, err in checks), f"Invalid <calc> in {a!r}: {checks}"
-            calc_count += len(checks)
-        else:
-            assert not checks, f"Unexpected <calc> in non-calc example {a!r}"
+    while len(examples) < num_examples:
+        need = num_examples - len(examples)
+        batch_n = min(chunk_size, int(need * 1.05) + 64)
+        prompt_strs: List[str] = []
+        reply_strs: List[str] = []
 
-        prompt_ids = [bos_id] + tok.encode(f"<|user|>{q}<|assistant|>", add_special_tokens=False).ids
-        reply_ids = tok.encode(a, add_special_tokens=False).ids + [eos_id]
-        full_ids = prompt_ids + reply_ids
+        for _ in range(batch_n):
+            fn, mode = weighted[rng.randrange(len(weighted))]
+            q_raw, a_raw = fn(rng)
+            q = sanitize_ascii(q_raw)
+            a = sanitize_ascii(a_raw)
+            assert is_strict_ascii(q) and is_strict_ascii(a), f"Non-ASCII in SFT example: {q!r} / {a!r}"
 
-        if len(full_ids) > MAX_SEQ_LEN:
-            full_ids = full_ids[:MAX_SEQ_LEN]
-            full_ids[-1] = eos_id
-            reply_len = max(1, len(full_ids) - len(prompt_ids))
-            labels = ([-100] * (len(full_ids) - reply_len)) + full_ids[-reply_len:]
-        else:
+            n_calc, n_cas, n_plot, errs = validate_tool_tags(a)
+            assert not errs, f"Tool tag validation failed in {a!r}: {errs}"
+
+            if mode == "calc":
+                assert n_calc > 0 and n_cas == 0 and n_plot == 0, f"Mode 'calc' mismatch in {a!r}"
+            elif mode == "cas":
+                assert n_cas > 0 and n_calc == 0 and n_plot == 0, f"Mode 'cas' mismatch in {a!r}"
+            elif mode == "plot":
+                assert n_plot > 0 and n_calc == 0 and n_cas == 0, f"Mode 'plot' mismatch in {a!r}"
+            elif mode == "none":
+                assert n_calc == 0 and n_cas == 0 and n_plot == 0, f"Mode 'none' mismatch in {a!r}"
+            else:
+                raise ValueError(f"Unknown mode: {mode}")
+
+            counts["calc"] += n_calc
+            counts["cas"] += n_cas
+            counts["plot"] += n_plot
+            prompt_strs.append(f"<|user|>{q}<|assistant|>")
+            reply_strs.append(a)
+
+        enc_prompts = tok.encode_batch(prompt_strs, add_special_tokens=False)
+        enc_replies = tok.encode_batch(reply_strs, add_special_tokens=False)
+
+        for ep, er in zip(enc_prompts, enc_replies):
+            prompt_ids = [bos_id] + ep.ids
+            reply_ids = er.ids + [eos_id]
+            full_ids = prompt_ids + reply_ids
+            if len(full_ids) > MAX_SFT_TOKENS:
+                filtered_len += 1
+                continue
             labels = ([-100] * len(prompt_ids)) + reply_ids
-
-        examples.append((full_ids, labels))
+            examples.append((full_ids, labels))
+            if len(examples) >= num_examples:
+                break
 
     print(
-        f"[Dataset] Built {len(examples):,} SFT pairs ({calc_count:,} verified <calc> tags, 0 errors)",
+        f"[Dataset] Built {len(examples):,} SFT pairs (<={MAX_SFT_TOKENS} tok, filtered={filtered_len}) | "
+        f"<calc>={counts['calc']:,}, <cas>={counts['cas']:,}, <plot>={counts['plot']:,}",
         flush=True,
     )
     return examples
 
 
 def load_core_replay_memmap(core_bin_path: Optional[str]) -> Optional[np.memmap]:
-    """Open Stage-1 `train_core.bin` for 15% textbook replay to curb SFT over-refusal."""
+    """Open Stage-1 `train_core.bin` for 20% textbook replay to preserve Stage-1 STEM knowledge."""
     if not core_bin_path or not os.path.isfile(core_bin_path):
         print(f"[Replay] Core replay binary not found ({core_bin_path}); using pure SFT batches.", flush=True)
         return None
     mm = np.memmap(core_bin_path, dtype=np.uint16, mode="r")
     if len(mm) <= MAX_SEQ_LEN + 2:
         return None
-    print(f"[Replay] Enabled 15% Stage-1 STEM replay from {core_bin_path} ({len(mm):,} tokens)", flush=True)
+    print(f"[Replay] Enabled {int(REPLAY_FRAC * 100)}% Stage-1 STEM replay from {core_bin_path} ({len(mm):,} tokens)", flush=True)
     return mm
 
 
@@ -104,12 +175,12 @@ def make_mixed_sft_batch(
     pad_id: int,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Collate SFT examples mixed with optional Stage-1 replay sequences into aligned `(x, y)` tensors."""
-    n_sft = len(sft_indices)
-    n_replay = int(round(n_sft * REPLAY_FRAC / (1.0 - REPLAY_FRAC))) if core_mm is not None else 0
-    if n_replay > n_sft // 2:
-        n_replay = n_sft // 2
-    n_keep = n_sft - n_replay
+    """Collate SFT examples mixed with optional 20% Stage-1 replay sequences into `(x, y)` tensors."""
+    n_total = len(sft_indices)
+    n_replay = int(round(n_total * REPLAY_FRAC)) if core_mm is not None else 0
+    if n_replay > n_total // 2:
+        n_replay = n_total // 2
+    n_keep = n_total - n_replay
 
     sft_items = [data[int(i)] for i in sft_indices[:n_keep]]
     seq_t = max((len(x) for x, _ in sft_items), default=MAX_SEQ_LEN) - 1
@@ -164,25 +235,57 @@ def eval_sft_val(
     return float(np.mean(losses))
 
 
+@torch.no_grad()
+def probe_greedy_responses(
+    model: LlamaModel,
+    tok: Tokenizer,
+    prompts: Sequence[str],
+    device: torch.device,
+    max_new_tokens: int = 96,
+) -> None:
+    """Print greedy sample generations on diagnostic prompts under active Q4 QAT weights."""
+    model.eval()
+    bos_id = tok.token_to_id("<bos>")
+    eos_id = tok.token_to_id("<eos>")
+    user_id = tok.token_to_id("<|user|>")
+    for q in prompts:
+        ids = [bos_id] + tok.encode(f"<|user|>{sanitize_ascii(q)}<|assistant|>", add_special_tokens=False).ids
+        x = torch.tensor([ids], dtype=torch.long, device=device)
+        gen_ids: List[int] = []
+        for _ in range(max_new_tokens):
+            if x.size(1) >= MAX_SEQ_LEN:
+                break
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                logits, _ = model(x, None)
+            nxt = int(torch.argmax(logits[0, -1, :]).item())
+            if nxt in (eos_id, bos_id, user_id):
+                break
+            gen_ids.append(nxt)
+            x = torch.cat([x, torch.tensor([[nxt]], dtype=torch.long, device=device)], dim=1)
+        out = tok.decode(gen_ids, skip_special_tokens=False)
+        print(f"[Probe] Q: {q!r} -> {out!r}", flush=True)
+    model.train()
+
+
 def run_sft_training(
     lang: str,
-    pool: Sequence[Tuple[int, Callable[[random.Random], Tuple[str, str]], bool]],
+    pool: Sequence[Tuple[int, Callable[[random.Random], Tuple[str, str]], Union[bool, str]]],
     init_ckpt: str,
     tok_json: str,
     core_bin: Optional[str],
     out_ckpt: str,
-    num_examples: int = 100_000,
+    num_examples: int = 280_000,
     batch_size: int = 32,
-    peak_lr: float = 8.0e-5,
-    min_lr: float = 8.0e-6,
-    target_val_loss: float = 0.025,
-    max_epochs: int = 1,
-    min_early_stop_steps: int = 800,
+    grad_accum_steps: int = 2,
+    max_steps: int = 1400,
+    peak_lr: float = 3.0e-4,
+    min_lr: float = 1.0e-5,
     q4_qat: bool = True,
     seed: int = 777,
     smoke_test: bool = False,
+    probe_prompts: Optional[Sequence[str]] = None,
 ) -> None:
-    """Fine-tune WSD base checkpoint with Q4_0 STE-QAT, 15% replay, and val-loss early stopping."""
+    """Fine-tune Stage-1/v2 checkpoint with Q4_0 STE-QAT, 20% replay, and cosine LR decay."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type != "cuda":
         raise RuntimeError("CUDA GPU required for Stage 2 SFT")
@@ -214,9 +317,9 @@ def run_sft_training(
     elif smoke_test:
         cfg = build_v2_config(max_seq_len=MAX_SEQ_LEN)
         model = LlamaModel(cfg).to(device)
-        print(f"[Smoke] {init_ckpt} not present; using fresh v2.0 ({model.count_parameters():,} params) on CUDA.", flush=True)
+        print(f"[Smoke] {init_ckpt} not present; using fresh v2.2 ({model.count_parameters():,} params) on CUDA.", flush=True)
     else:
-        raise FileNotFoundError(f"Base WSD checkpoint not found: {init_ckpt}")
+        raise FileNotFoundError(f"Base checkpoint not found: {init_ckpt}")
 
     model.set_q4_qat(q4_qat)
     if q4_qat:
@@ -234,9 +337,9 @@ def run_sft_training(
         fused=True,
     )
 
-    steps_per_epoch = max(1, len(train_data) // batch_size)
-    total_steps = 4 if smoke_test else max(1, steps_per_epoch * max_epochs)
-    warmup_steps = min(100, max(1, total_steps // 10))
+    total_steps = 4 if smoke_test else max(1, max_steps)
+    accum = max(1, grad_accum_steps)
+    warmup_steps = 1 if smoke_test else min(100, max(1, total_steps // 12))
     eval_interval = 2 if smoke_test else 100
     val_batches = 2 if smoke_test else 25
 
@@ -247,11 +350,10 @@ def run_sft_training(
     running_loss = 0.0
     best_val = float("inf")
     best_state = None
-    stopped_early = False
 
     print(
-        f"[Train] {lang.upper()} SFT | max_epochs={max_epochs} ({total_steps:,} steps, bsz={batch_size}) | "
-        f"target_val_loss={target_val_loss:.3f} (anti-overfitting cap)",
+        f"[Train] {lang.upper()} v2.2 SFT | opt_steps={total_steps:,}, batch={batch_size}x{accum}={batch_size*accum} | "
+        f"lr={peak_lr:.1e}->{min_lr:.1e} | replay={int(REPLAY_FRAC*100)}%",
         flush=True,
     )
 
@@ -266,22 +368,27 @@ def run_sft_training(
         for pg in optimizer.param_groups:
             pg["lr"] = lr
 
-        if perm_pos + batch_size > len(perm):
-            perm = rng.permutation(len(train_data))
-            perm_pos = 0
-        idx = perm[perm_pos : perm_pos + batch_size]
-        perm_pos += batch_size
-
-        xb, yb = make_mixed_sft_batch(train_data, idx, core_mm, rng, pad_id, device)
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            logits, _ = model(xb, None)
-            loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), yb.view(-1), ignore_index=-100)
-        loss.backward()
+        step_loss = 0.0
+        for _ in range(accum):
+            if perm_pos + batch_size > len(perm):
+                perm = rng.permutation(len(train_data))
+                perm_pos = 0
+            idx = perm[perm_pos : perm_pos + batch_size]
+            perm_pos += batch_size
+
+            xb, yb = make_mixed_sft_batch(train_data, idx, core_mm, rng, pad_id, device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                logits, _ = model(xb, None)
+                loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), yb.view(-1), ignore_index=-100)
+                loss_scaled = loss / float(accum)
+            loss_scaled.backward()
+            step_loss += float(loss.item()) / float(accum)
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
 
-        running_loss += float(loss.item())
+        running_loss += step_loss
         cur = step + 1
         if smoke_test or cur % 50 == 0 or cur == 1:
             denom = 1 if (cur == 1 or smoke_test) else 50
@@ -300,19 +407,16 @@ def run_sft_training(
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 mark = " [best]"
             print(f"[EVAL] step {cur:4d} | val_loss {val_loss:.4f} | best {best_val:.4f}{mark}", flush=True)
-            if not smoke_test and cur >= min_early_stop_steps and val_loss <= target_val_loss:
-                print(
-                    f"[EarlyStop] Reached val_loss={val_loss:.4f} <= {target_val_loss:.4f} at step {cur}; "
-                    f"halting to preserve Stage-1 STEM generalization.",
-                    flush=True,
-                )
-                stopped_early = True
-                break
 
     if smoke_test:
         peak_gb = torch.cuda.max_memory_allocated() / 1e9
         print(f"[SMOKE PASS] ({lang.upper()}) peak_vram={peak_gb:.2f} GB, steps={cur}, best_val={best_val:.4f}", flush=True)
         return
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    if probe_prompts:
+        probe_greedy_responses(model, tok, probe_prompts, device)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_ckpt)), exist_ok=True)
     tmp_ckpt = f"{out_ckpt}.tmp"
@@ -322,9 +426,8 @@ def run_sft_training(
             "config": asdict(cfg),
             "step": cur,
             "val_loss": best_val,
-            "stopped_early": stopped_early,
         },
         tmp_ckpt,
     )
     os.replace(tmp_ckpt, out_ckpt)
-    print(f"[DONE] Saved OOD-hardened v2.0 SFT checkpoint -> {out_ckpt}", flush=True)
+    print(f"[DONE] Saved v2.2 SFT checkpoint -> {out_ckpt}", flush=True)
