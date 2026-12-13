@@ -108,6 +108,14 @@ typedef enum {
     UI_ACT_QUIT = 5
 } UIAction;
 
+/* Scratchpad-style popup grid overlays triggered by trig, Ctrl+pi, or Catalog. */
+typedef enum {
+    UI_POPUP_NONE  = 0,
+    UI_POPUP_TRIG  = 1, /* 2x3: sin(, cos(, tan(, asin(, acos(, atan( */
+    UI_POPUP_CONST = 2, /* 2x3: pi, e, i, sqrt(, abs(, inf */
+    UI_POPUP_CAS   = 3  /* 2x4: solve(, diff(, integrate(, factor(, expand(, abs(, angle(, plot */
+} UIPopupMode;
+
 /* Complete framebuffer, scrollable chat history, modal menu, and input state. */
 typedef struct {
     uint16_t fb[LCD_W * LCD_H];
@@ -119,6 +127,8 @@ typedef struct {
     int      show_calc_drawer;
     int      menu_open;
     int      menu_sel;
+    int      popup_mode;
+    int      popup_sel;
     int      generating;
     int      is_fr;
     char     lang_badge[16];
@@ -164,6 +174,12 @@ int  ui_msg_set_plot(UIState *ui, int idx, const char *spec);
 void     ui_insert_text(UIState *ui, const char *text, int cursor_offset);
 /* Apply STEM quick-insert menu item `idx` to input buffer or output action. */
 void     ui_select_menu_item(UIState *ui, int idx, UIAction *out_act);
+/* Open or close a Scratchpad-style popup grid (`UI_POPUP_*`), resetting highlight. */
+void     ui_open_popup(UIState *ui, UIPopupMode mode);
+/* Move popup selection cursor by `(dx, dy)` across the 2D grid with wrap-around. */
+void     ui_popup_move(UIState *ui, int dx, int dy);
+/* Insert the currently highlighted popup entry at `input_cursor` and close the popup. */
+void     ui_popup_confirm(UIState *ui);
 
 /* Compose chat bubbles, header, input bar, and optional menu overlay, then blit LCD. */
 void     ui_render(UIState *ui);

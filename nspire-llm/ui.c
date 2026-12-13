@@ -1052,6 +1052,133 @@ static void render_menu_overlay(UIState *ui) {
     }
 }
 
+/* =========================================================================
+ * Scratchpad-Style Math Popup Grids (trig, Ctrl+pi Constants, Catalog CAS)
+ * ========================================================================= */
+
+static const char *const POPUP_TRIG_ITEMS[6] = {
+    "sin(", "cos(", "tan(",
+    "asin(", "acos(", "atan("
+};
+
+static const char *const POPUP_CONST_ITEMS[6] = {
+    "pi", "e", "i",
+    "sqrt(", "abs(", "inf"
+};
+
+static const char *const POPUP_CAS_ITEMS[8] = {
+    "solve(", "diff(", "integrate(", "factor(",
+    "expand(", "abs(", "angle(", "plot "
+};
+
+static void popup_grid_meta(int mode, int *out_cols, int *out_rows, int *out_count,
+                            const char *const **out_items, const char **out_title) {
+    if (mode == UI_POPUP_TRIG) {
+        *out_cols = 3; *out_rows = 2; *out_count = 6;
+        *out_items = POPUP_TRIG_ITEMS;
+        *out_title = "Trig [Arrows/Enter/Esc]";
+    } else if (mode == UI_POPUP_CONST) {
+        *out_cols = 3; *out_rows = 2; *out_count = 6;
+        *out_items = POPUP_CONST_ITEMS;
+        *out_title = "Constants & Ops [Enter]";
+    } else if (mode == UI_POPUP_CAS) {
+        *out_cols = 4; *out_rows = 2; *out_count = 8;
+        *out_items = POPUP_CAS_ITEMS;
+        *out_title = "CAS & Plot [Arrows/Enter]";
+    } else {
+        *out_cols = 1; *out_rows = 1; *out_count = 0;
+        *out_items = NULL;
+        *out_title = "";
+    }
+}
+
+void ui_open_popup(UIState *ui, UIPopupMode mode) {
+    if (!ui) return;
+    if (mode == UI_POPUP_NONE || ui->popup_mode == (int)mode) {
+        ui->popup_mode = UI_POPUP_NONE;
+        ui->popup_sel = 0;
+        return;
+    }
+    ui->menu_open = 0;
+    ui->popup_mode = (int)mode;
+    ui->popup_sel = 0;
+}
+
+void ui_popup_move(UIState *ui, int dx, int dy) {
+    if (!ui || ui->popup_mode == UI_POPUP_NONE) return;
+    int cols = 1, rows = 1, count = 0;
+    const char *const *items = NULL;
+    const char *title = NULL;
+    popup_grid_meta(ui->popup_mode, &cols, &rows, &count, &items, &title);
+    if (count <= 0) return;
+
+    int col = ui->popup_sel % cols;
+    int row = ui->popup_sel / cols;
+    col = (col + dx + cols) % cols;
+    row = (row + dy + rows) % rows;
+    int next = row * cols + col;
+    if (next >= count) next = count - 1;
+    ui->popup_sel = next;
+}
+
+void ui_popup_confirm(UIState *ui) {
+    if (!ui || ui->popup_mode == UI_POPUP_NONE) return;
+    int cols = 1, rows = 1, count = 0;
+    const char *const *items = NULL;
+    const char *title = NULL;
+    popup_grid_meta(ui->popup_mode, &cols, &rows, &count, &items, &title);
+    if (items && ui->popup_sel >= 0 && ui->popup_sel < count) {
+        ui_insert_text(ui, items[ui->popup_sel], -1);
+    }
+    ui->popup_mode = UI_POPUP_NONE;
+    ui->popup_sel = 0;
+}
+
+static void render_popup_grid(UIState *ui) {
+    int cols = 1, rows = 1, count = 0;
+    const char *const *items = NULL;
+    const char *title = NULL;
+    popup_grid_meta(ui->popup_mode, &cols, &rows, &count, &items, &title);
+    if (!items || count <= 0) return;
+
+    int is_cas = (ui->popup_mode == UI_POPUP_CAS);
+    int cell_w = is_cas ? 70 : 72;
+    int cell_h = 19;
+    int gap_x = is_cas ? 4 : 6;
+    int gap_y = 5;
+    int pad_x = 6;
+    int pw = 2 * pad_x + cols * cell_w + (cols - 1) * gap_x;
+    int ph = 24 + rows * cell_h + (rows - 1) * gap_y + 6;
+    int px = (LCD_W - pw) / 2;
+    int py = CHAT_BOTTOM - ph - 4;
+
+    draw_round_rect(ui->fb, px, py, pw, ph, BUBBLE_RADIUS,
+                    COL_DRAWER_BG,
+                    is_cas ? COL_CAS_PILL_BORDER : COL_HEADER_BORDER,
+                    0, LCD_H);
+    draw_text(ui->fb, px + 8, py + 5, title,
+              is_cas ? COL_CAS_PILL_TEXT : COL_PILL_TEXT, 0, LCD_H);
+    fill_rect(ui->fb, px + 6, py + 16, pw - 12, 1, COL_HEADER_BORDER, 0, LCD_H);
+
+    for (int i = 0; i < count; i++) {
+        int r = i / cols;
+        int c = i % cols;
+        int cx = px + pad_x + c * (cell_w + gap_x);
+        int cy = py + 22 + r * (cell_h + gap_y);
+        int sel = (i == ui->popup_sel);
+
+        uint16_t bg  = sel ? (is_cas ? COL_CAS_PILL_BG : COL_USER_BG) : COL_HEADER_BG;
+        uint16_t brd = sel ? (is_cas ? COL_CAS_PILL_BORDER : COL_USER_BORDER) : COL_HEADER_BORDER;
+        uint16_t txt = sel ? COL_BADGE_TEXT : COL_AI_TEXT;
+
+        draw_round_rect(ui->fb, cx, cy, cell_w, cell_h, 2, bg, brd, 0, LCD_H);
+        int tlen = (int)strlen(items[i]);
+        int tx = cx + (cell_w - tlen * FONT_CELL_W) / 2;
+        if (tx < cx + 2) tx = cx + 2;
+        draw_text(ui->fb, tx, cy + 6, items[i], txt, 0, LCD_H);
+    }
+}
+
 void ui_render(UIState *ui) {
     /* 1. Fill background */
     for (int i = 0; i < LCD_W * LCD_H; i++) {
@@ -1098,11 +1225,13 @@ void ui_render(UIState *ui) {
                   CHAT_TOP, CHAT_BOTTOM);
     }
 
-    /* 4. Header, Input Bar, Optional STEM Overlay */
+    /* 4. Header, Input Bar, Optional STEM Menu or Math Popup Overlay */
     render_header(ui);
     render_input_bar(ui);
     if (ui->menu_open) {
         render_menu_overlay(ui);
+    } else if (ui->popup_mode != UI_POPUP_NONE) {
+        render_popup_grid(ui);
     }
 
     ui->frame_count++;
@@ -1158,7 +1287,7 @@ static int poll_ascii_char(int shift, int ctrl) {
     if (isKeyPressed(KEY_NSPIRE_COLON))      return ':';
     if (isKeyPressed(KEY_NSPIRE_LP))         return ctrl ? ']' : (shift ? '[' : '(');
     if (isKeyPressed(KEY_NSPIRE_RP))         return ctrl ? '}' : (shift ? '{' : ')');
-    if (isKeyPressed(KEY_NSPIRE_DIVIDE))     return shift ? '\\' : '/';
+    if (isKeyPressed(KEY_NSPIRE_DIVIDE))     return ctrl ? 0 : (shift ? '\\' : '/');
     if (isKeyPressed(KEY_NSPIRE_MULTIPLY))   return shift ? '"' : '*';
     if (isKeyPressed(KEY_NSPIRE_MINUS))      return ctrl ? '_' : (shift ? '<' : '-');
     if (isKeyPressed(KEY_NSPIRE_NEGATIVE))   return shift ? '_' : '-';
@@ -1219,11 +1348,15 @@ void ui_select_menu_item(UIState *ui, int idx, UIAction *out_act) {
     }
 }
 
-/* Poll TI-Nspire keys, handle edge-triggered shortcuts (VAR/MENU/TAB/DOC/ESC) and repeat. */
+/* Poll TI-Nspire keys, handle edge-triggered shortcuts (VAR/MENU/TAB/DOC/trig/math/ESC) and repeat. */
 UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     static int prev_var = 0, prev_menu = 0, prev_tab = 0, prev_doc = 0;
-    static int prev_esc = 0, prev_enter = 0, prev_up = 0, prev_down = 0;
-    static int prev_left = 0, prev_right = 0;
+    static int prev_esc = 0, prev_enter = 0, prev_click = 0;
+    static int prev_up = 0, prev_down = 0, prev_left = 0, prev_right = 0;
+    static int prev_trig = 0, prev_cat = 0, prev_pi = 0;
+    static int prev_eexp = 0, prev_tenx = 0, prev_squ = 0;
+    static int prev_ii = 0, prev_cdiv = 0, prev_frac = 0;
+    static int wait_div_release = 0;
     static int prev_char = 0;
     static int hold_ticks = 0;
 
@@ -1239,11 +1372,28 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     int cur_doc = isKeyPressed(KEY_NSPIRE_DOC) ? 1 : 0;
     int cur_esc = isKeyPressed(KEY_NSPIRE_ESC) ? 1 : 0;
     int cur_enter = (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_RET)) ? 1 : 0;
+    int cur_click = isKeyPressed(KEY_NSPIRE_CLICK) ? 1 : 0;
     int cur_up = isKeyPressed(KEY_NSPIRE_UP) ? 1 : 0;
     int cur_down = isKeyPressed(KEY_NSPIRE_DOWN) ? 1 : 0;
     int cur_left = isKeyPressed(KEY_NSPIRE_LEFT) ? 1 : 0;
     int cur_right = isKeyPressed(KEY_NSPIRE_RIGHT) ? 1 : 0;
+    int cur_trig = isKeyPressed(KEY_NSPIRE_TRIG) ? 1 : 0;
+    int cur_cat = isKeyPressed(KEY_NSPIRE_CAT) ? 1 : 0;
+    int cur_pi = isKeyPressed(KEY_NSPIRE_PI) ? 1 : 0;
+    int cur_eexp = isKeyPressed(KEY_NSPIRE_eEXP) ? 1 : 0;
+    int cur_tenx = isKeyPressed(KEY_NSPIRE_TENX) ? 1 : 0;
+    int cur_squ = isKeyPressed(KEY_NSPIRE_SQU) ? 1 : 0;
+    int cur_ii = isKeyPressed(KEY_NSPIRE_II) ? 1 : 0;
+    int raw_div = isKeyPressed(KEY_NSPIRE_DIVIDE) ? 1 : 0;
+    int cur_cdiv = (cur_ctrl && raw_div) ? 1 : 0;
+    int cur_frac = isKeyPressed(KEY_NSPIRE_FRAC) ? 1 : 0;
+    if (!raw_div) {
+        wait_div_release = 0;
+    }
     int cur_char = poll_ascii_char(cur_shift, cur_ctrl);
+    if (wait_div_release && raw_div) {
+        cur_char = 0;
+    }
 
     int dirty = mod_changed;
     UIAction act = UI_ACT_NONE;
@@ -1255,20 +1405,28 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
 
     if (cur_menu && !prev_menu) {
         ui->menu_open = !ui->menu_open;
+        if (ui->menu_open) {
+            ui->popup_mode = UI_POPUP_NONE;
+        }
         dirty = 1;
     }
 
-    if (cur_tab && !prev_tab && !ui->menu_open) {
+    if (cur_tab && !prev_tab && !ui->menu_open && ui->popup_mode == UI_POPUP_NONE) {
         act = UI_ACT_SWITCH_LANG;
     }
 
-    if (cur_doc && !prev_doc && !ui->menu_open && act == UI_ACT_NONE) {
+    if (cur_doc && !prev_doc && !ui->menu_open &&
+        ui->popup_mode == UI_POPUP_NONE && act == UI_ACT_NONE) {
         act = UI_ACT_CLEAR;
     }
 
     if (cur_esc && !prev_esc) {
         if (ui->menu_open) {
             ui->menu_open = 0;
+            dirty = 1;
+        } else if (ui->popup_mode != UI_POPUP_NONE) {
+            ui->popup_mode = UI_POPUP_NONE;
+            ui->popup_sel = 0;
             dirty = 1;
         } else if (ui->input_len > 0) {
             ui->input_len = 0;
@@ -1285,13 +1443,73 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
         } else if (cur_down && !prev_down) {
             ui->menu_sel = (ui->menu_sel + 1) % UI_MENU_ITEMS;
             dirty = 1;
-        } else if (cur_enter && !prev_enter) {
+        } else if ((cur_enter && !prev_enter) || (cur_click && !prev_click)) {
             int sel = ui->menu_sel;
             ui->menu_open = 0;
             ui_select_menu_item(ui, sel, &act);
             dirty = 1;
         }
+    } else if (ui->popup_mode != UI_POPUP_NONE) {
+        if (cur_trig && !prev_trig && ui->popup_mode == UI_POPUP_TRIG) {
+            ui_open_popup(ui, UI_POPUP_NONE);
+            dirty = 1;
+        } else if (cur_cat && !prev_cat && ui->popup_mode == UI_POPUP_CAS) {
+            ui_open_popup(ui, UI_POPUP_NONE);
+            dirty = 1;
+        } else if (cur_pi && !prev_pi && cur_ctrl && ui->popup_mode == UI_POPUP_CONST) {
+            ui_open_popup(ui, UI_POPUP_NONE);
+            dirty = 1;
+        } else if (cur_left && !prev_left) {
+            ui_popup_move(ui, -1, 0);
+            dirty = 1;
+        } else if (cur_right && !prev_right) {
+            ui_popup_move(ui, 1, 0);
+            dirty = 1;
+        } else if (cur_up && !prev_up) {
+            ui_popup_move(ui, 0, -1);
+            dirty = 1;
+        } else if (cur_down && !prev_down) {
+            ui_popup_move(ui, 0, 1);
+            dirty = 1;
+        } else if ((cur_enter && !prev_enter) || (cur_click && !prev_click)) {
+            ui_popup_confirm(ui);
+            dirty = 1;
+        }
     } else {
+        /* Dedicated Scratchpad math buttons & Ctrl combos */
+        if (cur_trig && !prev_trig) {
+            ui_open_popup(ui, UI_POPUP_TRIG);
+            dirty = 1;
+        } else if (cur_cat && !prev_cat) {
+            ui_open_popup(ui, UI_POPUP_CAS);
+            dirty = 1;
+        } else if (cur_pi && !prev_pi) {
+            if (cur_ctrl) {
+                ui_open_popup(ui, UI_POPUP_CONST);
+            } else {
+                ui_insert_text(ui, "pi", -1);
+            }
+            dirty = 1;
+        } else if (cur_eexp && !prev_eexp) {
+            ui_insert_text(ui, cur_ctrl ? "ln(" : (cur_shift ? "e^" : "exp("), -1);
+            dirty = 1;
+        } else if (cur_tenx && !prev_tenx) {
+            ui_insert_text(ui, cur_ctrl ? "log(" : "10^", -1);
+            dirty = 1;
+        } else if (cur_squ && !prev_squ) {
+            ui_insert_text(ui, cur_ctrl ? "sqrt(" : "^2", -1);
+            dirty = 1;
+        } else if (cur_ii && !prev_ii) {
+            ui_insert_text(ui, "i", -1);
+            dirty = 1;
+        } else if ((cur_cdiv && !prev_cdiv) || (cur_frac && !prev_frac)) {
+            if (cur_cdiv) {
+                wait_div_release = 1;
+            }
+            ui_insert_text(ui, "()/()", 1);
+            dirty = 1;
+        }
+
         if (cur_up) {
             if (!prev_up || hold_ticks > 14) {
                 ui->scroll_y -= 24;
@@ -1375,10 +1593,20 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     prev_doc = cur_doc;
     prev_esc = cur_esc;
     prev_enter = cur_enter;
+    prev_click = cur_click;
     prev_up = cur_up;
     prev_down = cur_down;
     prev_left = cur_left;
     prev_right = cur_right;
+    prev_trig = cur_trig;
+    prev_cat = cur_cat;
+    prev_pi = cur_pi;
+    prev_eexp = cur_eexp;
+    prev_tenx = cur_tenx;
+    prev_squ = cur_squ;
+    prev_ii = cur_ii;
+    prev_cdiv = cur_cdiv;
+    prev_frac = cur_frac;
     prev_char = cur_char;
 
     if (dirty && act == UI_ACT_NONE) {

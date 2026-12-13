@@ -30,7 +30,7 @@ All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.1` target
 > **Notes (`v2.1` Runtime, Model & Training Specs):**
 > - **Architecture:** `35.93M` parameters (`35,926,528`; `dim=512`, `hidden_dim=1408`, `12` layers, `8` attention heads, `2` KV heads with 4:1 GQA, `V=4096` Byte-Level BPE tokenizer, `seq=256`, tied embeddings) — nearly 2x the parameters of `v1.2` (`18.42M`) in slightly less RAM.
 > - **Quantization & Footprint (`NSQ4` / `Q4_0`):** `18` B per `32`-weight block (`uint16_t` FP16 scale + `16` packed nibble bytes = `0.5625` B/weight). `model_q4.bin.tns` is **`19.31 MiB`** (`20,252,716` B) + `50–53 KB` `tokenizer.bin.tns` (`54,236` B EN / `51,296` B FR), for a total estimated CX II RAM footprint of **`~20.44 MiB`** (`< 22 MiB` heap ceiling). Preloads into a single contiguous RAM block (`[RAM preload]`) with per-tensor RAM and flash-streaming fallbacks, and stays backwards-compatible with `v1.2` `NSQ8` (`model_q8.bin.tns`).
-> - **`v2.1` C Engine & Native UI (`nspire-llm/main.c`, `cas_bridge.c`, `ui.c`, `ui.h`):** `242,604` B `nspire_llm.tns` featuring zero-spill pipelined ARMv5TE `SMLABB` 2-row tiled `Q4_0` and `Q8_0` dot-product kernels (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **per-turn KV cache reset** (`kv_pos = 0` at every new prompt so each question gets the full `256`-token context window while keeping visual chat scrollback intact), **`<cas>` Symbolic CAS Bridge** (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex arithmetic, plus TI-OS `math.evalStr` when hosted in Lua), **Inline `<plot>` 150×76 RGB565 curve renderer** with asymptote clamping, `DOC` key quick-clear, clean KV reset on `TAB` language switch, rounded-bubble chat UI, orange `<calc>` / cyan `<cas>` `[ result > ]` pills, `VAR` derivation drawer (`C:` & `CAS:`), `MENU` smart-cursor templates, instant `= <expr>` / `= cas <expr>` / `= plot <expr>` modes, nested-tag loop guard (`[loop stopped]`), live `tok/s` & `RAM 19.3M` status telemetry, and crisp `0xFFFF`-on-`0x1B7D` dynamic `EN 37M` / `FR 37M` (`NSQ4`) or `EN 18.4M` / `FR 18.4M` (`NSQ8`) header badges.
+> - **`v2.1` C Engine & Native UI (`nspire-llm/main.c`, `cas_bridge.c`, `ui.c`, `ui.h`):** `249,572` B `nspire_llm.tns` featuring zero-spill pipelined ARMv5TE `SMLABB` 2-row tiled `Q4_0` and `Q8_0` dot-product kernels (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **per-turn KV cache reset** (`kv_pos = 0` at every new prompt so each question gets the full `256`-token context window while keeping visual chat scrollback intact), **`<cas>` Symbolic CAS Bridge** (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex arithmetic, plus TI-OS `math.evalStr` when hosted in Lua), **Inline `<plot>` 150×76 RGB565 curve renderer** with asymptote clamping, **Scratchpad-style physical keypad popups** (`trig`, `Ctrl+pi` constants, `Book/Catalog` CAS functions, `x^2`/`Ctrl+x^2`, `e^x`/`Ctrl+e^x`, `10^x`/`Ctrl+10^x`, `Ctrl+div` fraction template, `i`), `DOC` key quick-clear, clean KV reset on `TAB` language switch, rounded-bubble chat UI, orange `<calc>` / cyan `<cas>` `[ result > ]` pills, `VAR` derivation drawer (`C:` & `CAS:`), `MENU` smart-cursor templates, instant `= <expr>` / `= cas <expr>` / `= plot <expr>` modes, nested-tag loop guard (`[loop stopped]`), live `tok/s` & `RAM 19.3M` status telemetry, and crisp `0xFFFF`-on-`0x1B7D` dynamic `EN 37M` / `FR 37M` (`NSQ4`) or `EN 18.4M` / `FR 18.4M` (`NSQ8`) header badges.
 > - **Training (`v2.0`):** `3.50B`-token WSD STEM pretraining (`53,400` steps on RunPod NVIDIA RTX PRO 6000 Blackwell; EN `val_core=1.7880`, `val_avg=1.8317`; FR `val_core=2.3407`, `val_avg=2.3386`) + Stage 2 `Q4_0` STE-QAT SFT (early stop at step `800`: EN `val_loss=0.0021`, FR `val_loss=0.0029`).
 > - Earlier CX CAS numbers (`20.59 MMAC/s`, `~0.93–1.66 tok/s`) were measured with **Nover 3 overclocking active (~220–240 MHz)** rather than stock 132 MHz.
 
@@ -87,7 +87,7 @@ What's in This Repo
 
 How to Install & Run (Prebuilt Zip — `v2.1`)
 
-- **English `v2.1` (`nspire-llm-v2.1-en.zip`, `18.05 MiB`)** and **French `v2.1` (`nspire-llm-v2.1-fr.zip`, `18.03 MiB`)** each bundle the updated `v2.1` `nspire_llm.tns` (`242,604` B), `bench.tns`, and the trained `v2.0` `model_q4.bin.tns` (`19.31 MiB`) + `tokenizer.bin.tns`.
+- **English `v2.1` (`nspire-llm-v2.1-en.zip`, `18.05 MiB`)** and **French `v2.1` (`nspire-llm-v2.1-fr.zip`, `18.03 MiB`)** each bundle the updated `v2.1` `nspire_llm.tns` (`249,572` B), `bench.tns`, and the trained `v2.0` `model_q4.bin.tns` (`19.31 MiB`) + `tokenizer.bin.tns`.
 - `nspire_llm.tns` automatically prefers `model_q4.bin.tns` (`v2.0` `37M`) and remains backwards-compatible with `v1.2` `model_q8.bin.tns` (`18.4M`).
 
 1. Make sure Ndless is installed and active on your TI-Nspire CX / CX II CAS.
@@ -127,6 +127,14 @@ Commands & `v2.1` UI Controls Inside the App
 `= cas <expr>` or `cas <expr>` — Instant symbolic CAS evaluation (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex numbers) displaying a cyan pill + `CAS:` drawer entry
 
 `= plot <expr[, xmin, xmax]>` or `plot <expr>` — Render a 150×76 RGB565 curve directly inside a chat bubble (default `[-10, 10]`, asymptote-clamped)
+
+`trig` — Open 2×3 trig popup grid (`sin(`, `cos(`, `tan(`, `asin(`, `acos(`, `atan(`) with D-pad + `Enter`/`Click` insertion
+
+`pi` / `Ctrl+pi` — Insert `pi`, or open 2×3 constants popup (`pi`, `e`, `i`, `sqrt(`, `abs(`, `inf`)
+
+`Book/Catalog` (`KEY_NSPIRE_CAT`) — Open 2×4 CAS & Plot popup grid (`solve(`, `diff(`, `integrate(`, `factor(`, `expand(`, `abs(`, `angle(`, `plot `)
+
+Physical math keys (`Ctrl` matches blue keypad labels) — `x^2` (`^2`) / `Ctrl+x^2` (`sqrt(`), `e^x` (`exp(`) / `Ctrl+e^x` (`ln(`), `10^x` (`10^`) / `Ctrl+10^x` (`log(`), `Ctrl+÷` (`()/()` with cursor inside numerator), `i` (`i`)
 
 `MENU` — Open the STEM quick-insert menu (`R = ? if V = , I = `, `f = ? if T =  ms`, `P = ? if V = , I = `, unit suffixes, `/demo`, language toggle, clear chat) with smart cursor placement at the first blank parameter
 
