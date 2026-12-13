@@ -30,7 +30,7 @@ Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — 
 > **Précisions (`v2.1` Moteur, Modèle & Entraînement) :**
 > - **Architecture :** `35,93M` de paramètres (`35 926 528` ; `dim=512`, `hidden_dim=1408`, `12` couches, `8` têtes d'attention, `2` têtes KV en GQA 4:1, tokenizer Byte-Level BPE `V=4096`, `seq=256`, embeddings partagés) — près de 2x la capacité de la `v1.2` (`18,42M`) dans un peu moins de RAM.
 > - **Quantification et empreinte (`NSQ4` / `Q4_0`) :** `18` octets par bloc de `32` poids (échelle FP16 `uint16_t` + `16` octets de quartets compactés = `0,5625` o/poids). `model_q4.bin.tns` pèse **`19,31 Mio`** (`20 252 716` o) + `50–53 Ko` pour `tokenizer.bin.tns` (`54 236` o EN / `51 296` o FR), soit une empreinte RAM totale estimée sur CX II de **`~20,44 Mio`** (`< 22 Mio`). Précharge tout le modèle en un bloc RAM contigu (`[RAM preload]`) avec repli par tenseur ou streaming flash, tout en restant rétrocompatible avec la `v1.2` `NSQ8` (`model_q8.bin.tns`).
-> - **Moteur C et interface native `v2.1` (`nspire-llm/main.c`, `cas_bridge.c`, `ui.c`, `ui.h`) :** `nspire_llm.tns` (`249 572` o) doté de noyaux produit scalaire `Q4_0` et `Q8_0` ARMv5TE `SMLABB` tuilés sur 2 lignes sans débordement de pile (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **réinitialisation du cache KV par question** (`kv_pos = 0` à chaque nouveau prompt pour garantir la fenêtre complète de `256` tokens par requête tout en conservant l'historique visuel des bulles), **pont CAS symbolique `<cas>`** (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, arithmétique complexe + `math.evalStr` TI-OS sous contexte Lua), **traceur graphique `<plot>` 150×76 RGB565 intégré** avec écrêtage des asymptotes, **popups et raccourcis clavier façon Scratchpad** (`trig`, constantes `Ctrl+pi`, catalogue CAS `Livre`, `x^2`/`Ctrl+x^2`, `e^x`/`Ctrl+e^x`, `10^x`/`Ctrl+10^x`, fraction `Ctrl+÷`, `i`), effacement rapide via `DOC`, reset KV sur changement de langue `TAB`, pilules orange `<calc>` et cyan `<cas>` (`[ result > ]`), tiroir `VAR` (`C:` & `CAS:`), modèles `MENU` à curseur intelligent, raccourcis directs `= <expr>` / `= cas <expr>` / `= plot <expr>`, garde-fou anti-boucle (`[loop stopped]`), télémétrie `tok/s` & `RAM 19.3M` et badge d'en-tête net `0xFFFF` sur `0x1B7D` (`EN 37M` / `FR 37M` / `37M`).
+> - **Moteur C et interface native `v2.1` (`nspire-llm/main.c`, `cas_bridge.c`, `ui.c`, `ui.h`) :** `nspire_llm.tns` (`249 976` o) doté de noyaux produit scalaire `Q4_0` et `Q8_0` ARMv5TE `SMLABB` tuilés sur 2 lignes sans débordement de pile (`dot32_2row_q4` / `dot32_1row_q4`, `dot32_2row_q8` / `dot32_1row_q8`), **réinitialisation du cache KV par question** (`kv_pos = 0` à chaque nouveau prompt pour garantir la fenêtre complète de `256` tokens par requête tout en conservant l'historique visuel des bulles), **pont CAS symbolique `<cas>`** (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, arithmétique complexe + `math.evalStr` TI-OS sous contexte Lua), **traceur graphique `<plot>` 150×76 RGB565 intégré** avec écrêtage des asymptotes, **26 glyphes 5×7 TI-Nspire math & accents français** (`√ π Ω ° θ × ÷ ± ≤ ≥ ≠ ∞ ² ³ · → é è ê à â ç ù û î ô` avec joli-affichage sans corruption de mots et normalisation ASCII), **les 4 palettes déroulantes façon Scratchpad** (`π`, `trig`, `Ctrl+=`, `Livre/Drapeau/Ctrl+×`) + raccourcis `Ctrl` directs (`Ctrl+x²`, `Ctrl+eˣ`, `Ctrl+10ˣ`, `Ctrl+÷`), **glissement capacitif sur le Touchpad** (`touchpad_scan()` pour défiler le chat pixel par pixel ou naviguer dans les grilles), effacement rapide via `DOC`, reset KV sur changement de langue `TAB`, pilules orange `<calc>` et cyan `<cas>` (`[ result > ]`), tiroir `VAR` (`C:` & `CAS:`), modèles `MENU` à curseur intelligent, raccourcis directs `= <expr>` / `= cas <expr>` / `= plot <expr>`, garde-fou anti-boucle (`[loop stopped]`), télémétrie `tok/s` & `RAM 19.3M` et badge d'en-tête net `0xFFFF` sur `0x1B7D` (`EN 37M` / `FR 37M` / `37M`).
 > - **Entraînement (`v2.0`) :** Pré-entraînement WSD STEM sur `3,50B` tokens (`53 400` étapes sur RunPod NVIDIA RTX PRO 6000 Blackwell ; EN `val_core=1,7880`, `val_avg=1,8317` ; FR `val_core=2,3407`, `val_avg=2,3386`) + SFT Stage 2 `Q4_0` STE-QAT (arrêt anticipé à l'étape `800` : EN `val_loss=0,0021`, FR `val_loss=0,0029`).
 > - Les mesures précédentes sur CX CAS (`20,59 MMAC/s`, `~0,93–1,66 tok/s`) ont été réalisées avec **l'overclocking Nover 3 actif (~220–240 MHz)** et non à 132 MHz d'origine.
 
@@ -87,7 +87,7 @@ Contenu du dépôt
 
 Installation et utilisation (archive précompilée — `v2.1`)
 
-- **Anglais `v2.1` (`nspire-llm-v2.1-en.zip`, `18,05 Mio`)** et **Français `v2.1` (`nspire-llm-v2.1-fr.zip`, `18,03 Mio`)** contiennent chacun l'exécutable mis à jour `nspire_llm.tns` (`249 572` o), `bench.tns`, et les poids `v2.0` `model_q4.bin.tns` (`19,31 Mio`) + `tokenizer.bin.tns`.
+- **Anglais `v2.1` (`nspire-llm-v2.1-en.zip`, `18,05 Mio`)** et **Français `v2.1` (`nspire-llm-v2.1-fr.zip`, `18,03 Mio`)** contiennent chacun l'exécutable mis à jour `nspire_llm.tns` (`249 976` o), `bench.tns`, et les poids `v2.0` `model_q4.bin.tns` (`19,31 Mio`) + `tokenizer.bin.tns`.
 - `nspire_llm.tns` charge automatiquement `model_q4.bin.tns` (`v2.0` `37M`) en priorité tout en restant rétrocompatible avec `model_q8.bin.tns` (`v1.2` `18,4M`).
 
 1. Assure-toi que Ndless est installé et actif sur ta TI-Nspire CX / CX II CAS.
@@ -128,13 +128,17 @@ Commandes et contrôles UI `v2.1` dans l'application
 
 `= plot <expr[, xmin, xmax]>` ou `plot <expr>` — Tracer une courbe RGB565 150×76 directement dans une bulle (`[-10, 10]` par défaut, asymptotes écrêtées)
 
-`trig` — Ouvrir la grille trigonométrique 2×3 (`sin(`, `cos(`, `tan(`, `asin(`, `acos(`, `atan(`) avec croix directionnelle + `Entrée`/`Clic`
+`trig` — Ouvrir la palette trigonométrique 2×3 (`sin(`, `cos(`, `tan(`, `asin(`, `acos(`, `atan(`) avec croix directionnelle / Touchpad + `Entrée`/`Clic`
 
-`pi` / `Ctrl+pi` — Insérer `pi`, ou ouvrir le sélecteur 2×3 (`pi`, `e`, `i`, `sqrt(`, `abs(`, `inf`)
+`π` (`KEY_NSPIRE_PI`) — Ouvrir la palette 3×3 des constantes et symboles (`π`, `e`, `i`, `∞`, `θ`, `°`, `Ω`, `√(`, `±`)
 
-`Livre / Catalogue` (`KEY_NSPIRE_CAT`) — Ouvrir la grille CAS & Graph 2×4 (`solve(`, `diff(`, `integrate(`, `factor(`, `expand(`, `abs(`, `angle(`, `plot `)
+`Ctrl+=` — Ouvrir la palette 2×3 des inégalités et relations (`≠`, `≤`, `≥`, `<`, `>`, `=`)
 
-Touches mathématiques directes (`Ctrl` correspond aux icônes bleues) — `x^2` (`^2`) / `Ctrl+x^2` (`sqrt(`), `e^x` (`exp(`) / `Ctrl+e^x` (`ln(`), `10^x` (`10^`) / `Ctrl+10^x` (`log(`), `Ctrl+÷` (`()/()` curseur au numérateur), `i` (`i`)
+`Livre / Drapeau / Ctrl+×` — Ouvrir la palette 3×3 de modèles mathématiques et CAS (`()/()` curseur dans le numérateur, `√(`, `²`, `³`, `ln(`, `log(`, `solve(`, `diff(`, `integrate(`)
+
+Raccourcis `Ctrl` directs — `Ctrl+x²` (`√(`), `Ctrl+eˣ` (`ln(`), `Ctrl+10ˣ` (`log(`), `Ctrl+÷` (`()/()` curseur au numérateur), `i` (`i`)
+
+Glissement Touchpad — Glisser le doigt verticalement sur le pavé tactile capacitif pour faire défiler la discussion pixel par pixel, ou naviguer dans un menu/palette ouvert et cliquer au centre pour valider
 
 `MENU` — Ouvrir le menu d'insertion rapide STEM (`R = ? si U = , I = `, `f = ? si T =  ms`, `P = ? si U = , I = `, suffixes d'unités, `/demo`, changement de langue, effacer) avec placement intelligent du curseur au premier paramètre
 
@@ -196,7 +200,7 @@ Prochaines étapes
 
 [x] Publier la **`v2.0` unifiée** (quantification 4 bits `Q4_0` + noyau `SMLABB` `matmul_q4` sans débordement + modèles EN & FR `35,93M` `Q4_0` STE-QAT à `25/26` EN et `22/23` FR OOD + interface RGB565)
 
-[x] Publier la mise à jour moteur **`v2.1`** (réinitialisation du cache KV sur `256` tokens par question en conservant l'historique visuel + pont CAS symbolique `<cas>` + traceur `<plot>` 150×76 intégré + effacement rapide `DOC` + badge d'en-tête corrigé)
+[x] Publier la mise à jour moteur **`v2.1`** (réinitialisation du cache KV sur `256` tokens par question en conservant l'historique visuel + pont CAS symbolique `<cas>` + traceur `<plot>` 150×76 intégré + 26 glyphes 5×7 math & français + 4 palettes `π` / `trig` / `Ctrl+=` / `Livre` + glissement capacitif Touchpad + effacement rapide `DOC` + badge d'en-tête corrigé)
 
 [ ] Mesurer la vitesse réelle `tok/s` de la `v2.1` `35,93M` `Q4_0` directement sur la TI-Nspire CX II-T CAS physique
 

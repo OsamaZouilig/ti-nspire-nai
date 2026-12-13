@@ -1614,7 +1614,8 @@ static const char *decode_token(const Tokenizer *t, int prev_token, int token) {
 }
 
 /*
- * Convert decoded token text into strict printable ASCII (expanding <0xHH> byte tokens).
+ * Convert decoded token text into printable ASCII + valid UTF-8 bytes (0x80..0xF4),
+ * expanding <0xHH> byte tokens so French accents render cleanly as 5x7 glyphs.
  */
 static void sanitize_piece_ascii(const char *piece, char *out, size_t cap) {
     size_t out_len = 0;
@@ -1633,7 +1634,9 @@ static void sanitize_piece_ascii(const char *piece, char *out, size_t cap) {
                 out[out_len++] = ' ';
                 out[out_len++] = ' ';
             }
-        } else if (byte_val == '\n' || (byte_val >= 0x20 && byte_val <= 0x7E)) {
+        } else if (byte_val == '\n' ||
+                   (byte_val >= 0x20u && byte_val <= 0x7Eu) ||
+                   (byte_val >= 0x80u && byte_val <= 0xF4u)) {
             if (out_len + 1 < cap) {
                 out[out_len++] = (char)byte_val;
             }
@@ -1972,27 +1975,29 @@ static float *resolve_and_inject_tag(Model *m, RunState *s, const Tokenizer *tok
                                      const char *expr, int *pos, int steps,
                                      int *last_token, int *aborted) {
     char inject_str[128];
+    char norm_expr[CALC_MAX_EXPR + 32];
+    ui_normalize_to_ascii(expr, norm_expr, sizeof(norm_expr));
 
     if (kind == TAG_STATE_IN_CALC) {
         int err = 0;
-        double res = eval_math_expr(expr, &err);
+        double res = eval_math_expr(norm_expr, &err);
         char val_str[32];
         if (err == 0) {
             format_calc_result(res, val_str, sizeof(val_str));
         } else {
             snprintf(val_str, sizeof(val_str), "ERR");
         }
-        ui_msg_add_calc(ui, ai_idx, expr, val_str);
+        ui_msg_add_calc(ui, ai_idx, norm_expr, val_str);
         snprintf(inject_str, sizeof(inject_str), " = %s%s", val_str, CALC_CLOSE_TAG);
     } else if (kind == TAG_STATE_IN_CAS) {
         char val_str[UI_CALC_RES_CAP];
-        if (!cas_eval(expr, val_str, sizeof(val_str)) && val_str[0] == '\0') {
+        if (!cas_eval(norm_expr, val_str, sizeof(val_str)) && val_str[0] == '\0') {
             snprintf(val_str, sizeof(val_str), "ERR");
         }
-        ui_msg_add_cas(ui, ai_idx, expr, val_str);
+        ui_msg_add_cas(ui, ai_idx, norm_expr, val_str);
         snprintf(inject_str, sizeof(inject_str), " = %s%s", val_str, CAS_CLOSE_TAG);
     } else {
-        if (!ui_msg_set_plot(ui, ai_idx, expr)) {
+        if (!ui_msg_set_plot(ui, ai_idx, norm_expr)) {
             ui_msg_append_text(ui, ai_idx, " [plot err]");
         }
         snprintf(inject_str, sizeof(inject_str), "%s", PLOT_CLOSE_TAG);
@@ -2559,16 +2564,23 @@ int main(void) {
         if (cmd[0] == '\0') {
             continue;
         }
-        if (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0) {
+        char ascii_buf[256];
+        ui_normalize_to_ascii(cmd, ascii_buf, sizeof(ascii_buf));
+        char *ascii_cmd = trim_whitespace(ascii_buf);
+        if (ascii_cmd[0] == '\0') {
+            continue;
+        }
+
+        if (strcmp(ascii_cmd, "/quit") == 0 || strcmp(ascii_cmd, "/exit") == 0) {
             break;
-        } else if (strcmp(cmd, "/clear") == 0) {
+        } else if (strcmp(ascii_cmd, "/clear") == 0) {
             reset_kv_cache(&state, &model.cfg);
             ui_clear_msgs(&g_ui);
             add_welcome_msg(&g_ui, &model, &tok, active_lang);
             ui_render(&g_ui);
-        } else if (strncmp(cmd, "/lang", 5) == 0 &&
-                   (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
-            char *arg = trim_whitespace(cmd + 5);
+        } else if (strncmp(ascii_cmd, "/lang", 5) == 0 &&
+                   (ascii_cmd[5] == '\0' || isspace((unsigned char)ascii_cmd[5]))) {
+            char *arg = trim_whitespace(ascii_cmd + 5);
             if (strcmp(arg, "en") == 0 || strcmp(arg, "EN") == 0) {
                 handle_switch_lang(&active_lang, LANG_EN, &model, &state, &tok, &g_ui);
             } else if (strcmp(arg, "fr") == 0 || strcmp(arg, "FR") == 0) {
@@ -2577,11 +2589,11 @@ int main(void) {
                 ui_add_msg(&g_ui, 1, "Usage: /lang <en|fr>");
                 ui_render(&g_ui);
             }
-        } else if (strcmp(cmd, "/demo") == 0) {
+        } else if (strcmp(ascii_cmd, "/demo") == 0) {
             const char *demo_p = tok.is_chat_v12 ? DEMO_PROMPT_V12 : lang_demo_prompt(active_lang);
             run_generation(&model, &state, &tok, &g_ui, "Demo STEM", demo_p);
-        } else if (cmd[0] == '=') {
-            char *expr = trim_whitespace(cmd + 1);
+        } else if (ascii_cmd[0] == '=') {
+            char *expr = trim_whitespace(ascii_cmd + 1);
             if (expr[0] == '\0') {
                 ui_add_msg(&g_ui, 1, "Usage: = <expr> | = cas <expr> | = plot <expr>");
                 ui_render(&g_ui);
@@ -2604,27 +2616,27 @@ int main(void) {
             } else {
                 run_direct_calc(&g_ui, cmd, expr);
             }
-        } else if (starts_with_kw_ci(cmd, "cas") || starts_with_kw_ci(cmd, "/cas")) {
-            size_t off = (cmd[0] == '/') ? 4u : 3u;
-            char *cas_e = trim_whitespace(cmd + off);
+        } else if (starts_with_kw_ci(ascii_cmd, "cas") || starts_with_kw_ci(ascii_cmd, "/cas")) {
+            size_t off = (ascii_cmd[0] == '/') ? 4u : 3u;
+            char *cas_e = trim_whitespace(ascii_cmd + off);
             if (cas_e[0] == '\0') {
                 ui_add_msg(&g_ui, 1, "Usage: cas <expr>");
                 ui_render(&g_ui);
             } else {
                 run_direct_cas(&g_ui, cmd, cas_e);
             }
-        } else if (starts_with_kw_ci(cmd, "plot") || starts_with_kw_ci(cmd, "/plot")) {
-            size_t off = (cmd[0] == '/') ? 5u : 4u;
-            char *plot_e = trim_whitespace(cmd + off);
+        } else if (starts_with_kw_ci(ascii_cmd, "plot") || starts_with_kw_ci(ascii_cmd, "/plot")) {
+            size_t off = (ascii_cmd[0] == '/') ? 5u : 4u;
+            char *plot_e = trim_whitespace(ascii_cmd + off);
             if (plot_e[0] == '\0') {
                 ui_add_msg(&g_ui, 1, "Usage: plot <expr[, xmin, xmax]>");
                 ui_render(&g_ui);
             } else {
                 run_direct_plot(&g_ui, cmd, plot_e);
             }
-        } else if (strncmp(cmd, "/calc", 5) == 0 &&
-                   (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
-            char *expr = trim_whitespace(cmd + 5);
+        } else if (strncmp(ascii_cmd, "/calc", 5) == 0 &&
+                   (ascii_cmd[5] == '\0' || isspace((unsigned char)ascii_cmd[5]))) {
+            char *expr = trim_whitespace(ascii_cmd + 5);
             if (expr[0] == '\0') {
                 ui_add_msg(&g_ui, 1, "Usage: /calc <expression>");
                 ui_render(&g_ui);
@@ -2632,7 +2644,7 @@ int main(void) {
                 run_direct_calc(&g_ui, cmd, expr);
             }
         } else {
-            format_stem_prompt(active_lang, &tok, cmd, formatted_prompt, sizeof(formatted_prompt));
+            format_stem_prompt(active_lang, &tok, ascii_cmd, formatted_prompt, sizeof(formatted_prompt));
             run_generation(&model, &state, &tok, &g_ui, cmd, formatted_prompt);
         }
     }

@@ -69,6 +69,39 @@
 #define UI_CALC_MARKER_BASE    0x01
 #define UI_CALC_PENDING_MARKER 0x05
 
+/*
+ * Custom 5x7 TI-Nspire math & French accent glyphs stored as single bytes
+ * 0x80..0x99 (disjoint from ASCII 0x20..0x7E and UTF-8 lead bytes 0xC2..0xF4).
+ */
+#define UI_GLYPH_FIRST 0x80
+#define UI_GLYPH_SQRT  0x80
+#define UI_GLYPH_PI    0x81
+#define UI_GLYPH_OHM   0x82
+#define UI_GLYPH_DEG   0x83
+#define UI_GLYPH_THETA 0x84
+#define UI_GLYPH_TIMES 0x85
+#define UI_GLYPH_DIV   0x86
+#define UI_GLYPH_PM    0x87
+#define UI_GLYPH_LE    0x88
+#define UI_GLYPH_GE    0x89
+#define UI_GLYPH_NE    0x8A
+#define UI_GLYPH_INF   0x8B
+#define UI_GLYPH_SUP2  0x8C
+#define UI_GLYPH_SUP3  0x8D
+#define UI_GLYPH_DOT   0x8E
+#define UI_GLYPH_ARROW 0x8F
+#define UI_GLYPH_EA    0x90
+#define UI_GLYPH_EG    0x91
+#define UI_GLYPH_EC    0x92
+#define UI_GLYPH_AG    0x93
+#define UI_GLYPH_AC    0x94
+#define UI_GLYPH_CC    0x95
+#define UI_GLYPH_UG    0x96
+#define UI_GLYPH_UC    0x97
+#define UI_GLYPH_IC    0x98
+#define UI_GLYPH_OC    0x99
+#define UI_GLYPH_LAST  0x99
+
 /* Single <calc> or <cas> result pill and drawer record attached to a UIMsg. */
 typedef struct {
     char expr[UI_CALC_EXPR_CAP];
@@ -96,6 +129,8 @@ typedef struct {
     int         n_calcs;
     int         calc_pending;
     UIPlotEntry plot;
+    uint8_t     utf8_buf[4];
+    int         utf8_len;
 } UIMsg;
 
 /* High-level user actions returned by ui_poll_input() and menu selection. */
@@ -108,12 +143,13 @@ typedef enum {
     UI_ACT_QUIT = 5
 } UIAction;
 
-/* Scratchpad-style popup grid overlays triggered by trig, Ctrl+pi, or Catalog. */
+/* Scratchpad-style popup grid overlays triggered by trig, pi, Ctrl+=, or Book/Catalog. */
 typedef enum {
     UI_POPUP_NONE  = 0,
     UI_POPUP_TRIG  = 1, /* 2x3: sin(, cos(, tan(, asin(, acos(, atan( */
-    UI_POPUP_CONST = 2, /* 2x3: pi, e, i, sqrt(, abs(, inf */
-    UI_POPUP_CAS   = 3  /* 2x4: solve(, diff(, integrate(, factor(, expand(, abs(, angle(, plot */
+    UI_POPUP_CONST = 2, /* 3x3: pi, e, i, inf, theta, deg, ohm, sqrt(, +- */
+    UI_POPUP_CAS   = 3, /* 3x3: ()/(), sqrt(, ^2, ^3, ln(, log(, solve(, diff(, integrate( */
+    UI_POPUP_INEQ  = 4  /* 2x3: !=, <=, >=, <, >, = */
 } UIPopupMode;
 
 /* Complete framebuffer, scrollable chat history, modal menu, and input state. */
@@ -159,8 +195,12 @@ void ui_set_status(UIState *ui, const char *status);
 void ui_clear_msgs(UIState *ui);
 /* Append a new user (is_ai=0) or assistant (is_ai=1) bubble, evicting oldest if full. */
 int  ui_add_msg(UIState *ui, int is_ai, const char *text);
-/* Append printable ASCII text onto message `idx`. */
+/* Append printable ASCII / UTF-8 glyphs onto message `idx`. */
 void ui_msg_append_text(UIState *ui, int idx, const char *piece);
+/* Convert ASCII math/units (`sqrt(`, `pi`, ` ohm`, ` deg`, `^2`, `<=`, etc.) into TI glyphs. */
+void ui_pretty_print_math(const char *src, char *dst, size_t cap);
+/* Normalize TI math/accent glyphs (0x80..0x99 or UTF-8) back into strict ASCII for CAS/LLM. */
+void ui_normalize_to_ascii(const char *src, char *dst, size_t cap);
 /* Show or hide the in-progress "[ ... ]" inline calculation pill on message `idx`. */
 void ui_msg_set_calc_pending(UIState *ui, int idx, int pending);
 /* Bind a resolved C calculation pill `[ result > ]` + drawer entry to message `idx`. */

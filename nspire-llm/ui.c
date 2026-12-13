@@ -13,6 +13,7 @@
 #include "ui.h"
 #include "cas_bridge.h"
 
+#include <ctype.h>
 #include <libndls.h>
 #include <math.h>
 #include <stdio.h>
@@ -120,6 +121,120 @@ static const uint8_t FONT5X7[95][5] = {
     {0x08, 0x04, 0x08, 0x10, 0x08}, /* '~' */
 };
 
+/* Extended 5x7 bitmaps for 0x80..0x99 (TI-Nspire math symbols & French accents). */
+static const uint8_t FONT_EXT[26][5] = {
+    {0x10, 0x60, 0x1C, 0x03, 0x01}, /* 0x80 sqrt */
+    {0x04, 0x7C, 0x04, 0x7C, 0x44}, /* 0x81 pi */
+    {0x4E, 0x71, 0x01, 0x71, 0x4E}, /* 0x82 Omega */
+    {0x06, 0x09, 0x09, 0x06, 0x00}, /* 0x83 deg */
+    {0x3E, 0x49, 0x49, 0x49, 0x3E}, /* 0x84 theta */
+    {0x22, 0x14, 0x08, 0x14, 0x22}, /* 0x85 times */
+    {0x08, 0x08, 0x2A, 0x08, 0x08}, /* 0x86 div */
+    {0x44, 0x44, 0x5F, 0x44, 0x44}, /* 0x87 +/- */
+    {0x40, 0x44, 0x4A, 0x51, 0x40}, /* 0x88 <= */
+    {0x40, 0x51, 0x4A, 0x44, 0x40}, /* 0x89 >= */
+    {0x54, 0x34, 0x1C, 0x16, 0x15}, /* 0x8A != */
+    {0x18, 0x24, 0x18, 0x24, 0x18}, /* 0x8B inf */
+    {0x12, 0x19, 0x15, 0x12, 0x00}, /* 0x8C ^2 */
+    {0x11, 0x15, 0x15, 0x0A, 0x00}, /* 0x8D ^3 */
+    {0x00, 0x18, 0x18, 0x00, 0x00}, /* 0x8E cdot */
+    {0x08, 0x08, 0x2A, 0x1C, 0x08}, /* 0x8F -> */
+    {0x38, 0x54, 0x56, 0x55, 0x18}, /* 0x90 e acute */
+    {0x38, 0x55, 0x56, 0x54, 0x18}, /* 0x91 e grave */
+    {0x38, 0x56, 0x55, 0x56, 0x18}, /* 0x92 e circ */
+    {0x20, 0x55, 0x56, 0x54, 0x78}, /* 0x93 a grave */
+    {0x20, 0x56, 0x55, 0x56, 0x78}, /* 0x94 a circ */
+    {0x0C, 0x52, 0x72, 0x12, 0x00}, /* 0x95 c cedilla */
+    {0x38, 0x41, 0x42, 0x20, 0x78}, /* 0x96 u grave */
+    {0x38, 0x42, 0x41, 0x22, 0x78}, /* 0x97 u circ */
+    {0x00, 0x42, 0x79, 0x42, 0x00}, /* 0x98 i circ */
+    {0x38, 0x46, 0x45, 0x46, 0x38}  /* 0x99 o circ */
+};
+
+/* Decode UTF-8 multi-byte sequence into single-byte glyph (0x80..0x99 or ASCII fallback). */
+static unsigned char decode_utf8_glyph(const unsigned char *s, int *consumed) {
+    if (!s || s[0] == '\0') {
+        if (consumed) *consumed = 0;
+        return 0;
+    }
+    if (s[0] < 0x80) {
+        if (consumed) *consumed = 1;
+        return s[0];
+    }
+    if (s[0] <= 0xBF) {
+        if (consumed) *consumed = 1;
+        return 0;
+    }
+    if (s[0] >= 0xC2 && s[0] <= 0xDF && (s[1] & 0xC0) == 0x80) {
+        if (consumed) *consumed = 2;
+        uint16_t cp = (uint16_t)(((s[0] & 0x1Fu) << 6) | (s[1] & 0x3Fu));
+        switch (cp) {
+            case 0x00B0: return UI_GLYPH_DEG;   /* degree */
+            case 0x00B1: return UI_GLYPH_PM;    /* plus-minus */
+            case 0x00B2: return UI_GLYPH_SUP2;  /* superscript 2 */
+            case 0x00B3: return UI_GLYPH_SUP3;  /* superscript 3 */
+            case 0x00B5: return 'u';            /* micro sign */
+            case 0x00B7: return UI_GLYPH_DOT;   /* middle dot */
+            case 0x00D7: return UI_GLYPH_TIMES; /* multiplication sign */
+            case 0x00F7: return UI_GLYPH_DIV;   /* division sign */
+            case 0x00C0:
+            case 0x00C2: return 'A';
+            case 0x00C7: return 'C';
+            case 0x00C8:
+            case 0x00C9:
+            case 0x00CA: return 'E';
+            case 0x00CE: return 'I';
+            case 0x00D4: return 'O';
+            case 0x00D9:
+            case 0x00DB: return 'U';
+            case 0x00E0: return UI_GLYPH_AG;
+            case 0x00E2: return UI_GLYPH_AC;
+            case 0x00E7: return UI_GLYPH_CC;
+            case 0x00E8: return UI_GLYPH_EG;
+            case 0x00E9: return UI_GLYPH_EA;
+            case 0x00EA: return UI_GLYPH_EC;
+            case 0x00EE: return UI_GLYPH_IC;
+            case 0x00F4: return UI_GLYPH_OC;
+            case 0x00F9: return UI_GLYPH_UG;
+            case 0x00FB: return UI_GLYPH_UC;
+            case 0x03A9: return UI_GLYPH_OHM;   /* Greek Omega */
+            case 0x03B8: return UI_GLYPH_THETA; /* Greek theta */
+            case 0x03BC: return 'u';            /* Greek mu */
+            case 0x03C0: return UI_GLYPH_PI;    /* Greek pi */
+            default: return 0;
+        }
+    }
+    if (s[0] >= 0xE0 && s[0] <= 0xEF &&
+        (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        if (consumed) *consumed = 3;
+        uint16_t cp = (uint16_t)(((s[0] & 0x0Fu) << 12) |
+                                 ((s[1] & 0x3Fu) << 6) |
+                                 (s[2] & 0x3Fu));
+        switch (cp) {
+            case 0x2013:
+            case 0x2014:
+            case 0x2212: return '-';            /* dashes / minus */
+            case 0x2019: return '\'';           /* right single quote */
+            case 0x2022: return UI_GLYPH_DOT;   /* bullet */
+            case 0x2126: return UI_GLYPH_OHM;   /* Ohm sign */
+            case 0x2192: return UI_GLYPH_ARROW; /* right arrow */
+            case 0x221A: return UI_GLYPH_SQRT;  /* square root */
+            case 0x221E: return UI_GLYPH_INF;   /* infinity */
+            case 0x2260: return UI_GLYPH_NE;    /* not equal */
+            case 0x2264: return UI_GLYPH_LE;    /* less or equal */
+            case 0x2265: return UI_GLYPH_GE;    /* greater or equal */
+            default: return 0;
+        }
+    }
+    if (s[0] >= 0xF0 && s[0] <= 0xF7 &&
+        (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        if (consumed) *consumed = 4;
+        return 0;
+    }
+    if (consumed) *consumed = 1;
+    return 0;
+}
+
 /* =========================================================================
  * Low-Level Clipped Framebuffer Primitives (RGB565)
  * ========================================================================= */
@@ -225,10 +340,14 @@ static void draw_round_rect(uint16_t *fb, int x, int y, int w, int h, int r,
 static void draw_char(uint16_t *fb, int x, int y, char ch, uint16_t col,
                       int clip_y0, int clip_y1) {
     unsigned char uc = (unsigned char)ch;
-    if (uc < 0x20 || uc > 0x7E) {
+    const uint8_t *glyph = NULL;
+    if (uc >= 0x20 && uc <= 0x7E) {
+        glyph = FONT5X7[uc - 0x20];
+    } else if (uc >= UI_GLYPH_FIRST && uc <= UI_GLYPH_LAST) {
+        glyph = FONT_EXT[uc - UI_GLYPH_FIRST];
+    } else {
         return;
     }
-    const uint8_t *glyph = FONT5X7[uc - 0x20];
     for (int col_i = 0; col_i < 5; col_i++) {
         int px = x + col_i;
         if (px < 0 || px >= LCD_W) {
@@ -246,12 +365,42 @@ static void draw_char(uint16_t *fb, int x, int y, char ch, uint16_t col,
     }
 }
 
+static int text_display_len(const char *s) {
+    if (!s) return 0;
+    int len = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != '\0') {
+        if (*p >= 0xC2) {
+            int cons = 1;
+            unsigned char g = decode_utf8_glyph(p, &cons);
+            if (g != 0) len++;
+            p += (cons > 0) ? cons : 1;
+        } else {
+            len++;
+            p++;
+        }
+    }
+    return len;
+}
+
 static void draw_text(uint16_t *fb, int x, int y, const char *s, uint16_t col,
                       int clip_y0, int clip_y1) {
     int cx = x;
-    for (int i = 0; s[i] != '\0'; i++) {
-        draw_char(fb, cx, y, s[i], col, clip_y0, clip_y1);
-        cx += FONT_CELL_W;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != '\0') {
+        if (*p >= 0xC2) {
+            int cons = 1;
+            unsigned char g = decode_utf8_glyph(p, &cons);
+            if (g != 0) {
+                draw_char(fb, cx, y, (char)g, col, clip_y0, clip_y1);
+                cx += FONT_CELL_W;
+            }
+            p += (cons > 0) ? cons : 1;
+        } else {
+            draw_char(fb, cx, y, (char)*p, col, clip_y0, clip_y1);
+            cx += FONT_CELL_W;
+            p++;
+        }
     }
 }
 
@@ -337,7 +486,33 @@ void ui_msg_append_text(UIState *ui, int idx, const char *piece) {
     for (int i = 0; piece[i] != '\0'; i++) {
         unsigned char c = (unsigned char)piece[i];
         if (c == '\t') c = ' ';
-        if (c != '\n' && (c < 0x20 || c > 0x7E)) {
+
+        if (m->utf8_len > 0) {
+            if ((c & 0xC0u) == 0x80u && m->utf8_len < 4) {
+                m->utf8_buf[m->utf8_len++] = c;
+                int expected = (m->utf8_buf[0] < 0xE0u) ? 2 :
+                               ((m->utf8_buf[0] < 0xF0u) ? 3 : 4);
+                if (m->utf8_len == expected) {
+                    int cons = 0;
+                    unsigned char g = decode_utf8_glyph(m->utf8_buf, &cons);
+                    m->utf8_len = 0;
+                    if (g != 0 && m->text_len + 1 < UI_MSG_MAX_TEXT) {
+                        m->text[m->text_len++] = (char)g;
+                    }
+                }
+                continue;
+            }
+            m->utf8_len = 0;
+        }
+
+        if (c >= 0xC2u && c <= 0xF4u) {
+            m->utf8_buf[0] = c;
+            m->utf8_len = 1;
+            continue;
+        }
+        if (c != '\n' &&
+            !(c >= 0x20u && c <= 0x7Eu) &&
+            !(c >= UI_GLYPH_FIRST && c <= UI_GLYPH_LAST)) {
             continue;
         }
         if (m->text_len + 1 >= UI_MSG_MAX_TEXT) {
@@ -346,6 +521,217 @@ void ui_msg_append_text(UIState *ui, int idx, const char *piece) {
         m->text[m->text_len++] = (char)c;
     }
     m->text[m->text_len] = '\0';
+}
+
+/* =========================================================================
+ * TI-Nspire Math Pretty-Printer & Strict ASCII Normalizer
+ * ========================================================================= */
+
+static int is_ident_char(char ch) {
+    unsigned char uc = (unsigned char)ch;
+    return isalnum(uc) || uc == '_';
+}
+
+static int ci_starts(const char *s, const char *lit) {
+    for (size_t i = 0; lit[i] != '\0'; i++) {
+        if (s[i] == '\0' || tolower((unsigned char)s[i]) != tolower((unsigned char)lit[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void ui_pretty_print_math(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t out = 0;
+    size_t i = 0;
+    while (src[i] != '\0' && out + 1 < cap) {
+        unsigned char uc = (unsigned char)src[i];
+
+        if (uc >= 0xC2u) {
+            int cons = 1;
+            unsigned char g = decode_utf8_glyph((const unsigned char *)(src + i), &cons);
+            if (g != 0) {
+                dst[out++] = (char)g;
+            }
+            i += (size_t)((cons > 0) ? cons : 1);
+            continue;
+        }
+        if (uc < 0x20u || (uc >= UI_GLYPH_FIRST && uc <= UI_GLYPH_LAST)) {
+            dst[out++] = (char)uc;
+            i++;
+            continue;
+        }
+
+        if (ci_starts(src + i, "sqrt(") && (i == 0 || !is_ident_char(src[i - 1]))) {
+            if (out + 2 >= cap) break;
+            dst[out++] = (char)UI_GLYPH_SQRT;
+            dst[out++] = '(';
+            i += 5;
+            continue;
+        }
+        if (ci_starts(src + i, "pi") &&
+            (i == 0 || (!isalpha((unsigned char)src[i - 1]) && src[i - 1] != '_')) &&
+            !is_ident_char(src[i + 2])) {
+            dst[out++] = (char)UI_GLYPH_PI;
+            i += 2;
+            continue;
+        }
+        if (src[i] == ' ' && ci_starts(src + i + 1, "ohm")) {
+            size_t adv = (tolower((unsigned char)src[i + 4]) == 's') ? 5u : 4u;
+            if (!is_ident_char(src[i + adv])) {
+                if (out + 2 >= cap) break;
+                dst[out++] = ' ';
+                dst[out++] = (char)UI_GLYPH_OHM;
+                i += adv;
+                continue;
+            }
+        }
+        if (src[i] == ' ' && ci_starts(src + i + 1, "deg") && !is_ident_char(src[i + 4])) {
+            dst[out++] = (char)UI_GLYPH_DEG;
+            i += 4;
+            continue;
+        }
+        if (ci_starts(src + i, "theta") &&
+            (i == 0 || !is_ident_char(src[i - 1])) &&
+            !is_ident_char(src[i + 5])) {
+            dst[out++] = (char)UI_GLYPH_THETA;
+            i += 5;
+            continue;
+        }
+        if (ci_starts(src + i, "inf") &&
+            (i == 0 || !is_ident_char(src[i - 1])) &&
+            !is_ident_char(src[i + 3])) {
+            dst[out++] = (char)UI_GLYPH_INF;
+            i += 3;
+            continue;
+        }
+        if (src[i] == '^' && src[i + 1] == '2' && !isdigit((unsigned char)src[i + 2])) {
+            dst[out++] = (char)UI_GLYPH_SUP2;
+            i += 2;
+            continue;
+        }
+        if (src[i] == '^' && src[i + 1] == '3' && !isdigit((unsigned char)src[i + 2])) {
+            dst[out++] = (char)UI_GLYPH_SUP3;
+            i += 2;
+            continue;
+        }
+        if (src[i] == '<' && src[i + 1] == '=') {
+            dst[out++] = (char)UI_GLYPH_LE;
+            i += 2;
+            continue;
+        }
+        if (src[i] == '>' && src[i + 1] == '=') {
+            dst[out++] = (char)UI_GLYPH_GE;
+            i += 2;
+            continue;
+        }
+        if (src[i] == '!' && src[i + 1] == '=') {
+            dst[out++] = (char)UI_GLYPH_NE;
+            i += 2;
+            continue;
+        }
+        if (src[i] == '+' && src[i + 1] == '/' && src[i + 2] == '-') {
+            dst[out++] = (char)UI_GLYPH_PM;
+            i += 3;
+            continue;
+        }
+        if (src[i] == '+' && src[i + 1] == '-') {
+            dst[out++] = (char)UI_GLYPH_PM;
+            i += 2;
+            continue;
+        }
+        if (src[i] == '-' && src[i + 1] == '>') {
+            dst[out++] = (char)UI_GLYPH_ARROW;
+            i += 2;
+            continue;
+        }
+
+        dst[out++] = (char)uc;
+        i++;
+    }
+    dst[out] = '\0';
+}
+
+static void append_ascii_str(char *dst, size_t *out, size_t cap, const char *s) {
+    while (*s != '\0' && *out + 1 < cap) {
+        dst[(*out)++] = *s++;
+    }
+}
+
+void ui_normalize_to_ascii(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t out = 0;
+    size_t i = 0;
+    while (src[i] != '\0' && out + 1 < cap) {
+        unsigned char g = (unsigned char)src[i];
+        if (g >= 0xC2u) {
+            int cons = 1;
+            unsigned char dec = decode_utf8_glyph((const unsigned char *)(src + i), &cons);
+            i += (size_t)((cons > 0) ? cons : 1);
+            if (dec == 0) {
+                continue;
+            }
+            g = dec;
+        } else {
+            i++;
+        }
+
+        if (g >= UI_GLYPH_FIRST && g <= UI_GLYPH_LAST) {
+            switch (g) {
+                case UI_GLYPH_SQRT:  append_ascii_str(dst, &out, cap, "sqrt"); break;
+                case UI_GLYPH_PI:    append_ascii_str(dst, &out, cap, "pi"); break;
+                case UI_GLYPH_OHM:
+                    append_ascii_str(dst, &out, cap,
+                        (out == 0 || dst[out - 1] == ' ') ? "ohm" : " ohm");
+                    break;
+                case UI_GLYPH_DEG:
+                    append_ascii_str(dst, &out, cap,
+                        (out == 0 || dst[out - 1] == ' ') ? "deg" : " deg");
+                    break;
+                case UI_GLYPH_THETA: append_ascii_str(dst, &out, cap, "theta"); break;
+                case UI_GLYPH_TIMES: append_ascii_str(dst, &out, cap, "*"); break;
+                case UI_GLYPH_DIV:   append_ascii_str(dst, &out, cap, "/"); break;
+                case UI_GLYPH_PM:    append_ascii_str(dst, &out, cap, "+-"); break;
+                case UI_GLYPH_LE:    append_ascii_str(dst, &out, cap, "<="); break;
+                case UI_GLYPH_GE:    append_ascii_str(dst, &out, cap, ">="); break;
+                case UI_GLYPH_NE:    append_ascii_str(dst, &out, cap, "!="); break;
+                case UI_GLYPH_INF:   append_ascii_str(dst, &out, cap, "inf"); break;
+                case UI_GLYPH_SUP2:  append_ascii_str(dst, &out, cap, "^2"); break;
+                case UI_GLYPH_SUP3:  append_ascii_str(dst, &out, cap, "^3"); break;
+                case UI_GLYPH_DOT:   append_ascii_str(dst, &out, cap, "*"); break;
+                case UI_GLYPH_ARROW: append_ascii_str(dst, &out, cap, "->"); break;
+                case UI_GLYPH_EA:
+                case UI_GLYPH_EG:
+                case UI_GLYPH_EC:    dst[out++] = 'e'; break;
+                case UI_GLYPH_AG:
+                case UI_GLYPH_AC:    dst[out++] = 'a'; break;
+                case UI_GLYPH_CC:    dst[out++] = 'c'; break;
+                case UI_GLYPH_UG:
+                case UI_GLYPH_UC:    dst[out++] = 'u'; break;
+                case UI_GLYPH_IC:    dst[out++] = 'i'; break;
+                case UI_GLYPH_OC:    dst[out++] = 'o'; break;
+                default: break;
+            }
+        } else if (g == '\t') {
+            dst[out++] = ' ';
+        } else if (g == '\n' || (g >= 0x20u && g <= 0x7Eu)) {
+            dst[out++] = (char)g;
+        }
+    }
+    dst[out] = '\0';
 }
 
 void ui_msg_set_calc_pending(UIState *ui, int idx, int pending) {
@@ -532,7 +918,7 @@ int ui_msg_set_plot(UIState *ui, int idx, const char *spec) {
         ymax += pad;
     }
 
-    snprintf(m->plot.expr, sizeof(m->plot.expr), "%s", parts[0]);
+    snprintf(m->plot.expr, sizeof(m->plot.expr), "%.71s", parts[0]);
     m->plot.xmin = xmin;
     m->plot.xmax = xmax;
     m->plot.ymin = ymin;
@@ -654,10 +1040,11 @@ static int draw_plot_box(uint16_t *fb, const UIPlotEntry *pl, int px, int py,
         prev_y = cur_y;
     }
 
-    char x0s[16], x1s[16], cap[64];
+    char x0s[16], x1s[16], pexpr[80], cap[64];
     nspire_format_num(pl->xmin, x0s, sizeof(x0s));
     nspire_format_num(pl->xmax, x1s, sizeof(x1s));
-    snprintf(cap, sizeof(cap), "y=%.20s [%.12s,%.12s]", pl->expr, x0s, x1s);
+    ui_pretty_print_math(pl->expr, pexpr, sizeof(pexpr));
+    snprintf(cap, sizeof(cap), "y=%.20s [%.12s,%.12s]", pexpr, x0s, x1s);
     draw_text(fb, px + 2, py + ph + 3, cap, COL_CAS_PILL_TEXT, cy0, cy1);
     return total_h;
 }
@@ -672,17 +1059,18 @@ static void format_pill_label(const UIMsg *m, int is_pending, int slot,
         snprintf(out, cap, "...");
         return;
     }
-    const char *res = m->calcs[slot].result;
+    char pres[112];
+    ui_pretty_print_math(m->calcs[slot].result, pres, sizeof(pres));
     char arrow = show_drawer ? 'v' : '>';
-    int rlen = (int)strlen(res);
+    int rlen = text_display_len(pres);
     if (max_chars > 6 && rlen + 2 > max_chars) {
         int keep = max_chars - 5;
         if (keep < 1) keep = 1;
         if (keep > 64) keep = 64;
-        snprintf(out, cap, "%.*s... %c", keep, res, arrow);
+        snprintf(out, cap, "%.*s... %c", keep, pres, arrow);
         return;
     }
-    snprintf(out, cap, "%.96s %c", res, arrow);
+    snprintf(out, cap, "%.96s %c", pres, arrow);
 }
 
 static int calc_drawer_box(uint16_t *fb, const UIMsg *m, int dx, int dy, int dw, int draw) {
@@ -691,10 +1079,11 @@ static int calc_drawer_box(uint16_t *fb, const UIMsg *m, int dx, int dy, int dw,
 
     int total_rows = 0;
     for (int k = 0; k < m->n_calcs; k++) {
-        char line_buf[224];
-        snprintf(line_buf, sizeof(line_buf), "%s: %s = %s",
-                 m->calcs[k].is_cas ? "CAS" : "C",
-                 m->calcs[k].expr, m->calcs[k].result);
+        char pexpr[128], pres[128], line_buf[224];
+        ui_pretty_print_math(m->calcs[k].expr, pexpr, sizeof(pexpr));
+        ui_pretty_print_math(m->calcs[k].result, pres, sizeof(pres));
+        snprintf(line_buf, sizeof(line_buf), "%s: %.96s = %.96s",
+                 m->calcs[k].is_cas ? "CAS" : "C", pexpr, pres);
         int len = (int)strlen(line_buf);
         int rows_k = (len + max_chars - 1) / max_chars;
         total_rows += (rows_k < 1) ? 1 : rows_k;
@@ -709,10 +1098,11 @@ static int calc_drawer_box(uint16_t *fb, const UIMsg *m, int dx, int dy, int dw,
                     COL_DRAWER_BG, COL_DRAWER_BORDER, CHAT_TOP, CHAT_BOTTOM);
     int cur_row = 0;
     for (int k = 0; k < m->n_calcs; k++) {
-        char line_buf[224];
-        snprintf(line_buf, sizeof(line_buf), "%s: %s = %s",
-                 m->calcs[k].is_cas ? "CAS" : "C",
-                 m->calcs[k].expr, m->calcs[k].result);
+        char pexpr[128], pres[128], line_buf[224];
+        ui_pretty_print_math(m->calcs[k].expr, pexpr, sizeof(pexpr));
+        ui_pretty_print_math(m->calcs[k].result, pres, sizeof(pres));
+        snprintf(line_buf, sizeof(line_buf), "%s: %.96s = %.96s",
+                 m->calcs[k].is_cas ? "CAS" : "C", pexpr, pres);
         int len = (int)strlen(line_buf);
         int rows_k = (len + max_chars - 1) / max_chars;
         if (rows_k < 1) rows_k = 1;
@@ -756,7 +1146,9 @@ static int measure_or_draw_msg(uint16_t *fb, const UIMsg *m, int bx, int by, int
     int max_w = 0;
     int line_has_pill = 0;
 
-    const char *p = m->text;
+    char pretty_buf[UI_MSG_MAX_TEXT];
+    ui_pretty_print_math(m->text, pretty_buf, sizeof(pretty_buf));
+    const char *p = pretty_buf;
     while (*p != '\0') {
         unsigned char uc = (unsigned char)*p;
         if (uc == '\n') {
@@ -820,7 +1212,7 @@ static int measure_or_draw_msg(uint16_t *fb, const UIMsg *m, int bx, int by, int
         int wchars = 0;
         while (p[wchars] != '\0') {
             unsigned char wc = (unsigned char)p[wchars];
-            if (wc == ' ' || wc == '\n' || wc < 0x20) {
+            if (wc == ' ' || wc == '\n' || wc < 0x20u) {
                 break;
             }
             wchars++;
@@ -934,11 +1326,11 @@ static const MenuItem MENU_FR[UI_MENU_ITEMS] = {
     {"Ohm: R = ? si U = , I = ",   "R = ? si U = , I = ", 13, UI_ACT_NONE,        0},
     {"Freq: f = ? si T =  ms",     "f = ? si T =  ms",    13, UI_ACT_NONE,        0},
     {"Puiss: P = ? si U = , I = ", "P = ? si U = , I = ", 13, UI_ACT_NONE,        0},
-    {"Unite: + mA",                " mA",                -1, UI_ACT_NONE,        0},
-    {"Unite: + kohm",              " kohm",              -1, UI_ACT_NONE,        0},
-    {"Unite: + km/h",              " km/h",              -1, UI_ACT_NONE,        0},
+    {"Unit\x90: + mA",             " mA",                -1, UI_ACT_NONE,        0},
+    {"Unit\x90: + k\x82",          " kohm",              -1, UI_ACT_NONE,        0},
+    {"Unit\x90: + km/h",           " km/h",              -1, UI_ACT_NONE,        0},
     {"Lancer /demo",               NULL,                 -1, UI_ACT_DEMO,        0},
-    {"Details calcul [VAR]",       NULL,                 -1, UI_ACT_NONE,        1},
+    {"D\x90" "tails calcul [VAR]", NULL,                 -1, UI_ACT_NONE,        1},
     {"Changer FR / EN [TAB]",      NULL,                 -1, UI_ACT_SWITCH_LANG, 0},
     {"Effacer discussion [DOC]",   NULL,                 -1, UI_ACT_CLEAR,       0},
     {"Quitter nAI",                NULL,                 -1, UI_ACT_QUIT,        0}
@@ -1053,38 +1445,55 @@ static void render_menu_overlay(UIState *ui) {
 }
 
 /* =========================================================================
- * Scratchpad-Style Math Popup Grids (trig, Ctrl+pi Constants, Catalog CAS)
+ * Scratchpad-Style Math Popup Grids (pi, trig, Ctrl+= Ineq, Book/Templates)
  * ========================================================================= */
 
-static const char *const POPUP_TRIG_ITEMS[6] = {
-    "sin(", "cos(", "tan(",
-    "asin(", "acos(", "atan("
+typedef struct {
+    const char *label;
+    const char *insert_text;
+    int         cursor_offset;
+} PopupItem;
+
+static const PopupItem POPUP_TRIG_ITEMS[6] = {
+    {"sin(",  "sin(",  -1}, {"cos(",  "cos(",  -1}, {"tan(",  "tan(",  -1},
+    {"asin(", "asin(", -1}, {"acos(", "acos(", -1}, {"atan(", "atan(", -1}
 };
 
-static const char *const POPUP_CONST_ITEMS[6] = {
-    "pi", "e", "i",
-    "sqrt(", "abs(", "inf"
+static const PopupItem POPUP_CONST_ITEMS[9] = {
+    {"\x81",  "\x81",  -1}, {"e",    "e",    -1}, {"i",    "i",    -1},
+    {"\x8B",  "\x8B",  -1}, {"\x84", "\x84", -1}, {"\x83", "\x83", -1},
+    {"\x82",  " \x82", -1}, {"\x80(", "\x80(", -1}, {"\x87", "\x87", -1}
 };
 
-static const char *const POPUP_CAS_ITEMS[8] = {
-    "solve(", "diff(", "integrate(", "factor(",
-    "expand(", "abs(", "angle(", "plot "
+static const PopupItem POPUP_INEQ_ITEMS[6] = {
+    {"\x8A", "\x8A", -1}, {"\x88", "\x88", -1}, {"\x89", "\x89", -1},
+    {"<",    "<",    -1}, {">",    ">",    -1}, {"=",    "=",    -1}
+};
+
+static const PopupItem POPUP_CAS_ITEMS[9] = {
+    {"()/()",      "()/()",       1}, {"\x80(",   "\x80(",    -1}, {"\x8C",    "\x8C",    -1},
+    {"\x8D",       "\x8D",       -1}, {"ln(",     "ln(",      -1}, {"log(",    "log(",    -1},
+    {"solve(",     "solve(",     -1}, {"diff(",   "diff(",    -1}, {"integrate(", "integrate(", -1}
 };
 
 static void popup_grid_meta(int mode, int *out_cols, int *out_rows, int *out_count,
-                            const char *const **out_items, const char **out_title) {
+                            const PopupItem **out_items, const char **out_title) {
     if (mode == UI_POPUP_TRIG) {
         *out_cols = 3; *out_rows = 2; *out_count = 6;
         *out_items = POPUP_TRIG_ITEMS;
-        *out_title = "Trig [Arrows/Enter/Esc]";
+        *out_title = "Trig [Arrows/Touch/Enter]";
     } else if (mode == UI_POPUP_CONST) {
-        *out_cols = 3; *out_rows = 2; *out_count = 6;
+        *out_cols = 3; *out_rows = 3; *out_count = 9;
         *out_items = POPUP_CONST_ITEMS;
-        *out_title = "Constants & Ops [Enter]";
+        *out_title = "Constants & Symbols";
+    } else if (mode == UI_POPUP_INEQ) {
+        *out_cols = 3; *out_rows = 2; *out_count = 6;
+        *out_items = POPUP_INEQ_ITEMS;
+        *out_title = "Relations & Inequalities";
     } else if (mode == UI_POPUP_CAS) {
-        *out_cols = 4; *out_rows = 2; *out_count = 8;
+        *out_cols = 3; *out_rows = 3; *out_count = 9;
         *out_items = POPUP_CAS_ITEMS;
-        *out_title = "CAS & Plot [Arrows/Enter]";
+        *out_title = "Math Templates & CAS";
     } else {
         *out_cols = 1; *out_rows = 1; *out_count = 0;
         *out_items = NULL;
@@ -1107,7 +1516,7 @@ void ui_open_popup(UIState *ui, UIPopupMode mode) {
 void ui_popup_move(UIState *ui, int dx, int dy) {
     if (!ui || ui->popup_mode == UI_POPUP_NONE) return;
     int cols = 1, rows = 1, count = 0;
-    const char *const *items = NULL;
+    const PopupItem *items = NULL;
     const char *title = NULL;
     popup_grid_meta(ui->popup_mode, &cols, &rows, &count, &items, &title);
     if (count <= 0) return;
@@ -1124,11 +1533,12 @@ void ui_popup_move(UIState *ui, int dx, int dy) {
 void ui_popup_confirm(UIState *ui) {
     if (!ui || ui->popup_mode == UI_POPUP_NONE) return;
     int cols = 1, rows = 1, count = 0;
-    const char *const *items = NULL;
+    const PopupItem *items = NULL;
     const char *title = NULL;
     popup_grid_meta(ui->popup_mode, &cols, &rows, &count, &items, &title);
     if (items && ui->popup_sel >= 0 && ui->popup_sel < count) {
-        ui_insert_text(ui, items[ui->popup_sel], -1);
+        ui_insert_text(ui, items[ui->popup_sel].insert_text,
+                       items[ui->popup_sel].cursor_offset);
     }
     ui->popup_mode = UI_POPUP_NONE;
     ui->popup_sel = 0;
@@ -1136,16 +1546,16 @@ void ui_popup_confirm(UIState *ui) {
 
 static void render_popup_grid(UIState *ui) {
     int cols = 1, rows = 1, count = 0;
-    const char *const *items = NULL;
+    const PopupItem *items = NULL;
     const char *title = NULL;
     popup_grid_meta(ui->popup_mode, &cols, &rows, &count, &items, &title);
     if (!items || count <= 0) return;
 
     int is_cas = (ui->popup_mode == UI_POPUP_CAS);
-    int cell_w = is_cas ? 70 : 72;
-    int cell_h = 19;
-    int gap_x = is_cas ? 4 : 6;
-    int gap_y = 5;
+    int cell_w = 72;
+    int cell_h = (rows >= 3) ? 18 : 19;
+    int gap_x = 6;
+    int gap_y = (rows >= 3) ? 4 : 5;
     int pad_x = 6;
     int pw = 2 * pad_x + cols * cell_w + (cols - 1) * gap_x;
     int ph = 24 + rows * cell_h + (rows - 1) * gap_y + 6;
@@ -1172,10 +1582,10 @@ static void render_popup_grid(UIState *ui) {
         uint16_t txt = sel ? COL_BADGE_TEXT : COL_AI_TEXT;
 
         draw_round_rect(ui->fb, cx, cy, cell_w, cell_h, 2, bg, brd, 0, LCD_H);
-        int tlen = (int)strlen(items[i]);
+        int tlen = text_display_len(items[i].label);
         int tx = cx + (cell_w - tlen * FONT_CELL_W) / 2;
         if (tx < cx + 2) tx = cx + 2;
-        draw_text(ui->fb, tx, cy + 6, items[i], txt, 0, LCD_H);
+        draw_text(ui->fb, tx, cy + (cell_h - 7) / 2, items[i].label, txt, 0, LCD_H);
     }
 }
 
@@ -1288,11 +1698,11 @@ static int poll_ascii_char(int shift, int ctrl) {
     if (isKeyPressed(KEY_NSPIRE_LP))         return ctrl ? ']' : (shift ? '[' : '(');
     if (isKeyPressed(KEY_NSPIRE_RP))         return ctrl ? '}' : (shift ? '{' : ')');
     if (isKeyPressed(KEY_NSPIRE_DIVIDE))     return ctrl ? 0 : (shift ? '\\' : '/');
-    if (isKeyPressed(KEY_NSPIRE_MULTIPLY))   return shift ? '"' : '*';
+    if (isKeyPressed(KEY_NSPIRE_MULTIPLY))   return ctrl ? 0 : (shift ? '"' : '*');
     if (isKeyPressed(KEY_NSPIRE_MINUS))      return ctrl ? '_' : (shift ? '<' : '-');
     if (isKeyPressed(KEY_NSPIRE_NEGATIVE))   return shift ? '_' : '-';
     if (isKeyPressed(KEY_NSPIRE_PLUS))       return shift ? '>' : '+';
-    if (isKeyPressed(KEY_NSPIRE_EQU))        return shift ? '|' : '=';
+    if (isKeyPressed(KEY_NSPIRE_EQU))        return ctrl ? 0 : (shift ? '|' : '=');
     if (isKeyPressed(KEY_NSPIRE_LTHAN))      return '<';
     if (isKeyPressed(KEY_NSPIRE_GTHAN))      return '>';
     if (isKeyPressed(KEY_NSPIRE_QUOTE))      return '"';
@@ -1348,15 +1758,142 @@ void ui_select_menu_item(UIState *ui, int idx, UIAction *out_act) {
     }
 }
 
-/* Poll TI-Nspire keys, handle edge-triggered shortcuts (VAR/MENU/TAB/DOC/trig/math/ESC) and repeat. */
+/* Capacitive touchpad sliding for smooth viewport scrolling and popup/menu selection. */
+static void poll_touchpad_slide(UIState *ui, int cur_click, int *dirty, UIAction *out_act) {
+    static int tp_was_contact = 0;
+    static int last_tp_x = 0;
+    static int last_tp_y = 0;
+    static int accum_x = 0;
+    static int accum_y = 0;
+    static int prev_tp_pressed = 0;
+
+    const touchpad_info_t *info = touchpad_getinfo();
+    touchpad_report_t tp;
+    memset(&tp, 0, sizeof(tp));
+    if (!info || info->width == 0 || info->height == 0 || touchpad_scan(&tp) != 0) {
+        tp_was_contact = 0;
+        prev_tp_pressed = 0;
+        return;
+    }
+
+    if (tp.contact && tp.pressed) {
+        tp_was_contact = 1;
+        last_tp_x = (int)tp.x;
+        last_tp_y = (int)tp.y;
+        accum_x = 0;
+        accum_y = 0;
+    } else if (tp.contact && !tp.pressed) {
+        if (!tp_was_contact) {
+            tp_was_contact = 1;
+            last_tp_x = (int)tp.x;
+            last_tp_y = (int)tp.y;
+            accum_x = 0;
+            accum_y = 0;
+        } else {
+            int dx = (int)tp.x - last_tp_x;
+            int dy = (int)tp.y - last_tp_y;
+            last_tp_x = (int)tp.x;
+            last_tp_y = (int)tp.y;
+
+            int abs_dx = (dx < 0) ? -dx : dx;
+            int abs_dy = (dy < 0) ? -dy : dy;
+            if (abs_dx + abs_dy >= 4) {
+                if (ui->menu_open) {
+                    int step_y = (int)info->height / 9;
+                    if (step_y < 20) step_y = 20;
+                    accum_y += dy;
+                    while (accum_y <= -step_y) {
+                        ui->menu_sel = (ui->menu_sel + 1) % UI_MENU_ITEMS;
+                        accum_y += step_y;
+                        *dirty = 1;
+                    }
+                    while (accum_y >= step_y) {
+                        ui->menu_sel = (ui->menu_sel + UI_MENU_ITEMS - 1) % UI_MENU_ITEMS;
+                        accum_y -= step_y;
+                        *dirty = 1;
+                    }
+                } else if (ui->popup_mode != UI_POPUP_NONE) {
+                    int step_x = (int)info->width / 5;
+                    int step_y = (int)info->height / 5;
+                    if (step_x < 24) step_x = 24;
+                    if (step_y < 24) step_y = 24;
+                    accum_x += dx;
+                    accum_y += dy;
+                    while (accum_x >= step_x) {
+                        ui_popup_move(ui, 1, 0);
+                        accum_x -= step_x;
+                        *dirty = 1;
+                    }
+                    while (accum_x <= -step_x) {
+                        ui_popup_move(ui, -1, 0);
+                        accum_x += step_x;
+                        *dirty = 1;
+                    }
+                    while (accum_y <= -step_y) {
+                        ui_popup_move(ui, 0, 1);
+                        accum_y += step_y;
+                        *dirty = 1;
+                    }
+                    while (accum_y >= step_y) {
+                        ui_popup_move(ui, 0, -1);
+                        accum_y -= step_y;
+                        *dirty = 1;
+                    }
+                } else if (ui->max_scroll > 0) {
+                    accum_y += dy;
+                    int px = (accum_y * 180) / (int)info->height;
+                    if (px != 0) {
+                        accum_y -= (px * (int)info->height) / 180;
+                        ui->scroll_y += px;
+                        if (ui->scroll_y < 0) ui->scroll_y = 0;
+                        if (ui->scroll_y >= ui->max_scroll) {
+                            ui->scroll_y = ui->max_scroll;
+                            ui->auto_scroll = 1;
+                        } else {
+                            ui->auto_scroll = 0;
+                        }
+                        *dirty = 1;
+                    }
+                }
+            }
+        }
+    } else if (!tp.contact) {
+        tp_was_contact = 0;
+        accum_x = 0;
+        accum_y = 0;
+    }
+
+    int cur_tp_pressed = tp.pressed ? 1 : 0;
+    if (cur_tp_pressed && !prev_tp_pressed && !cur_click) {
+        int in_center = ((int)tp.x > (int)info->width / 4) &&
+                        ((int)tp.x < ((int)info->width * 3) / 4) &&
+                        ((int)tp.y > (int)info->height / 4) &&
+                        ((int)tp.y < ((int)info->height * 3) / 4);
+        if (in_center) {
+            if (ui->menu_open) {
+                int sel = ui->menu_sel;
+                ui->menu_open = 0;
+                ui_select_menu_item(ui, sel, out_act);
+                *dirty = 1;
+            } else if (ui->popup_mode != UI_POPUP_NONE) {
+                ui_popup_confirm(ui);
+                *dirty = 1;
+            }
+        }
+    }
+    prev_tp_pressed = cur_tp_pressed;
+}
+
+/* Poll TI-Nspire keys, handle edge-triggered shortcuts, popups, and touchpad sliding. */
 UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     static int prev_var = 0, prev_menu = 0, prev_tab = 0, prev_doc = 0;
     static int prev_esc = 0, prev_enter = 0, prev_click = 0;
     static int prev_up = 0, prev_down = 0, prev_left = 0, prev_right = 0;
-    static int prev_trig = 0, prev_cat = 0, prev_pi = 0;
+    static int prev_trig = 0, prev_cat = 0, prev_flag = 0, prev_pi = 0;
     static int prev_eexp = 0, prev_tenx = 0, prev_squ = 0;
     static int prev_ii = 0, prev_cdiv = 0, prev_frac = 0;
-    static int wait_div_release = 0;
+    static int prev_cequ = 0, prev_cmul = 0;
+    static int wait_div_release = 0, wait_equ_release = 0, wait_mul_release = 0;
     static int prev_char = 0;
     static int hold_ticks = 0;
 
@@ -1379,19 +1916,26 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     int cur_right = isKeyPressed(KEY_NSPIRE_RIGHT) ? 1 : 0;
     int cur_trig = isKeyPressed(KEY_NSPIRE_TRIG) ? 1 : 0;
     int cur_cat = isKeyPressed(KEY_NSPIRE_CAT) ? 1 : 0;
+    int cur_flag = isKeyPressed(KEY_NSPIRE_FLAG) ? 1 : 0;
     int cur_pi = isKeyPressed(KEY_NSPIRE_PI) ? 1 : 0;
     int cur_eexp = isKeyPressed(KEY_NSPIRE_eEXP) ? 1 : 0;
     int cur_tenx = isKeyPressed(KEY_NSPIRE_TENX) ? 1 : 0;
     int cur_squ = isKeyPressed(KEY_NSPIRE_SQU) ? 1 : 0;
     int cur_ii = isKeyPressed(KEY_NSPIRE_II) ? 1 : 0;
     int raw_div = isKeyPressed(KEY_NSPIRE_DIVIDE) ? 1 : 0;
+    int raw_equ = isKeyPressed(KEY_NSPIRE_EQU) ? 1 : 0;
+    int raw_mul = isKeyPressed(KEY_NSPIRE_MULTIPLY) ? 1 : 0;
     int cur_cdiv = (cur_ctrl && raw_div) ? 1 : 0;
+    int cur_cequ = (cur_ctrl && raw_equ) ? 1 : 0;
+    int cur_cmul = (cur_ctrl && raw_mul) ? 1 : 0;
     int cur_frac = isKeyPressed(KEY_NSPIRE_FRAC) ? 1 : 0;
-    if (!raw_div) {
-        wait_div_release = 0;
-    }
+    if (!raw_div) wait_div_release = 0;
+    if (!raw_equ) wait_equ_release = 0;
+    if (!raw_mul) wait_mul_release = 0;
     int cur_char = poll_ascii_char(cur_shift, cur_ctrl);
-    if (wait_div_release && raw_div) {
+    if ((wait_div_release && raw_div) ||
+        (wait_equ_release && raw_equ) ||
+        (wait_mul_release && raw_mul)) {
         cur_char = 0;
     }
 
@@ -1453,10 +1997,16 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
         if (cur_trig && !prev_trig && ui->popup_mode == UI_POPUP_TRIG) {
             ui_open_popup(ui, UI_POPUP_NONE);
             dirty = 1;
-        } else if (cur_cat && !prev_cat && ui->popup_mode == UI_POPUP_CAS) {
+        } else if (((cur_cat && !prev_cat) || (cur_flag && !prev_flag) ||
+                    (cur_cmul && !prev_cmul)) && ui->popup_mode == UI_POPUP_CAS) {
+            if (cur_cmul) wait_mul_release = 1;
             ui_open_popup(ui, UI_POPUP_NONE);
             dirty = 1;
-        } else if (cur_pi && !prev_pi && cur_ctrl && ui->popup_mode == UI_POPUP_CONST) {
+        } else if (cur_pi && !prev_pi && ui->popup_mode == UI_POPUP_CONST) {
+            ui_open_popup(ui, UI_POPUP_NONE);
+            dirty = 1;
+        } else if (cur_cequ && !prev_cequ && ui->popup_mode == UI_POPUP_INEQ) {
+            wait_equ_release = 1;
             ui_open_popup(ui, UI_POPUP_NONE);
             dirty = 1;
         } else if (cur_left && !prev_left) {
@@ -1476,19 +2026,21 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
             dirty = 1;
         }
     } else {
-        /* Dedicated Scratchpad math buttons & Ctrl combos */
+        /* Dedicated Scratchpad drop-down palettes & Ctrl math shortcuts */
         if (cur_trig && !prev_trig) {
             ui_open_popup(ui, UI_POPUP_TRIG);
             dirty = 1;
-        } else if (cur_cat && !prev_cat) {
+        } else if ((cur_cat && !prev_cat) || (cur_flag && !prev_flag) ||
+                   (cur_cmul && !prev_cmul)) {
+            if (cur_cmul) wait_mul_release = 1;
             ui_open_popup(ui, UI_POPUP_CAS);
             dirty = 1;
+        } else if (cur_cequ && !prev_cequ) {
+            wait_equ_release = 1;
+            ui_open_popup(ui, UI_POPUP_INEQ);
+            dirty = 1;
         } else if (cur_pi && !prev_pi) {
-            if (cur_ctrl) {
-                ui_open_popup(ui, UI_POPUP_CONST);
-            } else {
-                ui_insert_text(ui, "pi", -1);
-            }
+            ui_open_popup(ui, UI_POPUP_CONST);
             dirty = 1;
         } else if (cur_eexp && !prev_eexp) {
             ui_insert_text(ui, cur_ctrl ? "ln(" : (cur_shift ? "e^" : "exp("), -1);
@@ -1497,7 +2049,7 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
             ui_insert_text(ui, cur_ctrl ? "log(" : "10^", -1);
             dirty = 1;
         } else if (cur_squ && !prev_squ) {
-            ui_insert_text(ui, cur_ctrl ? "sqrt(" : "^2", -1);
+            ui_insert_text(ui, cur_ctrl ? "\x80(" : "\x8C", -1);
             dirty = 1;
         } else if (cur_ii && !prev_ii) {
             ui_insert_text(ui, "i", -1);
@@ -1579,6 +2131,10 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
         }
     }
 
+    if (act == UI_ACT_NONE) {
+        poll_touchpad_slide(ui, cur_click, &dirty, &act);
+    }
+
     if ((cur_char == prev_char && cur_char != 0) ||
         (cur_up && prev_up) || (cur_down && prev_down) ||
         (cur_left && prev_left) || (cur_right && prev_right)) {
@@ -1600,12 +2156,15 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     prev_right = cur_right;
     prev_trig = cur_trig;
     prev_cat = cur_cat;
+    prev_flag = cur_flag;
     prev_pi = cur_pi;
     prev_eexp = cur_eexp;
     prev_tenx = cur_tenx;
     prev_squ = cur_squ;
     prev_ii = cur_ii;
     prev_cdiv = cur_cdiv;
+    prev_cequ = cur_cequ;
+    prev_cmul = cur_cmul;
     prev_frac = cur_frac;
     prev_char = cur_char;
 
