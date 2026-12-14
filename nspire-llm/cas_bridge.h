@@ -5,15 +5,17 @@
 
 /*
  * cas_bridge.h — Extended Real Math Evaluator, Hybrid TI-Nspire CAS Bridge,
- *                and Plot Expression Sampler for nAI v2.1.
+ *                and Plot Expression Sampler for nAI v2.2.
  *
  * Evaluation tiers for cas_eval():
  *   1. On TI-Nspire OS under an active Lua ScriptApp context (when
  *      nl_lua_getstate() != NULL), delegates via protected lua_pcall() to
- *      TI's native math.evalStr() engine and normalizes UTF-8 output to ASCII.
+ *      TI's native math.evalStr("string(<expr>)") engine and normalizes UTF-8
+ *      output to ASCII.
  *   2. Standalone native .tns apps, non-CAS calculators, and NSPIRE_HOST_TEST:
  *      uses an embedded, crash-safe C symbolic CAS covering solve(), diff(),
- *      integrate(), factor(), expand(), and complex arithmetic (abs/angle/i).
+ *      integrate() (elementary, linear substitution, arctan/sqrt, LIATE by
+ *      parts, definite F(b)-F(a)), factor(), expand(), and complex arithmetic.
  */
 
 /* Evaluate a scalar real expression, optionally binding variable `x = x_val` (`has_x != 0`). */

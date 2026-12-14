@@ -1,4 +1,4 @@
-# Target selector for nAI v2.1 (Q4_0 / Q8_0 + native 320x240 RGB565 UI):
+# Target selector for nAI v2.2 (Q4_0 / Q8_0 + native 320x240 RGB565 UI + CAS/Plot):
 #   make CX2=1   -> TI-Nspire CX II / CX II-T CAS (default release target)
 #   make CX2=0   -> Original TI-Nspire CX / CX CAS
 # --uses-lcd-blit true enables RGB565 framebuffer blitting under Ndless 5.x+.

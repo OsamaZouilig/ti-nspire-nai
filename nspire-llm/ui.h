@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* =========================================================================
- * nAI v2.1 — Native TI-Nspire 320x240 RGB565 Framebuffer UI Specification
+ * nAI v2.2 — Native TI-Nspire 320x240 RGB565 Framebuffer UI Specification
  * ========================================================================= */
 
 #define LCD_W            320
@@ -140,8 +140,27 @@ typedef enum {
     UI_ACT_SWITCH_LANG = 2,
     UI_ACT_CLEAR = 3,
     UI_ACT_DEMO = 4,
-    UI_ACT_QUIT = 5
+    UI_ACT_QUIT = 5,
+    UI_ACT_EXPORT = 6
 } UIAction;
+
+/* Full-screen interactive 320x240 <plot> viewer with trace cursor and zoom/pan. */
+typedef struct {
+    int    active;
+    char   expr[72];
+    double xmin;
+    double xmax;
+    double ymin;
+    double ymax;
+    int    cursor_px;
+    int    show_grid;
+    int    coord_mode;
+    double trace_x;
+    double trace_y;
+    int    trace_valid;
+    int    near_root;
+    double root_x;
+} UIPlotViewer;
 
 /* Scratchpad-style popup grid overlays triggered by trig, pi, Ctrl+=, or Book/Catalog. */
 typedef enum {
@@ -174,9 +193,12 @@ typedef struct {
     int      input_cursor;
     int      shift_held;
     int      ctrl_held;
-    int      last_gen_tokens;
-    uint32_t last_gen_ms;
-    uint32_t frame_count;
+    int          last_gen_tokens;
+    uint32_t     last_gen_ms;
+    uint32_t     frame_count;
+    UIPlotViewer plot_view;
+    char         toast_text[96];
+    int          toast_frames;
 } UIState;
 
 /* Initialize RGB565 framebuffer state and switch LCD hardware via libndls. */
@@ -209,6 +231,18 @@ void ui_msg_add_calc(UIState *ui, int idx, const char *expr, const char *result)
 void ui_msg_add_cas(UIState *ui, int idx, const char *expr, const char *result);
 /* Sample and attach an inline `<plot>` graph (`"expr"` or `"expr, xmin, xmax"`). Returns 1 on success. */
 int  ui_msg_set_plot(UIState *ui, int idx, const char *spec);
+/* Open full-screen interactive 320x240 plot viewer with trace cursor and zoom. */
+int  ui_open_plot_viewer(UIState *ui, const char *expr, double xmin, double xmax);
+/* Move full-screen plot trace cursor to pixel X (`0..LCD_W-1`) and evaluate (x, y). */
+void ui_plot_viewer_trace(UIState *ui, int cursor_px);
+/* Zoom full-screen plot around trace cursor (`factor < 1` zooms in, `> 1` zooms out). */
+void ui_plot_viewer_zoom(UIState *ui, double factor);
+/* Close the full-screen plot viewer and return to chat view. */
+void ui_plot_viewer_close(UIState *ui);
+/* Open the most recent `<plot>` bubble currently visible (or latest in chat). */
+int  ui_open_latest_plot(UIState *ui);
+/* Display a brief confirmation toast banner above the input bar. */
+void ui_show_toast(UIState *ui, const char *msg);
 
 /* Insert `text` at current input cursor; place cursor at `cursor_offset` (or end if < 0). */
 void     ui_insert_text(UIState *ui, const char *text, int cursor_offset);

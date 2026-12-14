@@ -18,37 +18,34 @@ Each language model goes through **3.50B tokens of Warmup-Stable-Decay (WSD) STE
 2. Evaluate & Render Natively: When the C runtime sees `<calc>` or `<cas>`, it pauses token generation, solves the arithmetic or symbolic CAS operation directly on the calculator's CPU, and renders an interactive inline pill (`[ 300 > ]` in orange or `[ 3*x^2 + 2 > ]` in cyan) inside the chat bubble—press `VAR` at any time to toggle the inset derivation drawer (`C:` / `CAS:`). `<plot>expr</plot>` renders an inline 150x76 RGB565 graph directly inside the bubble.
 3. Keep Talking: The exact tool result is fed back cleanly through the model's KV cache so it finishes multi-step answers cleanly (e.g., emitting both `abs(2+2i)` and `angle(2+2i)` for polar conversion).
 
-## `v2.1` Architecture, Quantization, Speed & Hardware Benchmarks
+## `v2.2` Pure-C Runtime Upgrade, Quantization, Speed & Hardware Benchmarks
 
-All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.1` targets **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) and remains source-compatible with original **TI-Nspire CX / CX CAS** (`CX2=0`). It upgrades both the **`35.93M` `Q4_0` STE-QAT EN & FR models** (280K pairs + autonomous `<cas>`/`<plot>`) and the **ARM926EJ-S C inference engine** for faster on-device generation.
+All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.2` is a pure-C runtime & CAS/UI upgrade targeting **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) and source-compatible with original **TI-Nspire CX / CX CAS** (`CX2=0`), running seamlessly on top of our existing `v2.1` `35.93M` `Q4_0` EN & FR model weights (`model_q4.bin.tns`).
 
 | Calculator Model | CPU Clock | Max Contiguous `malloc()` | Raw `INT8` MatMul (`512x512`) | Est. 15M LLM / Measured Speed |
 | --- | --- | --- | --- | --- |
 | **TI-Nspire CX CAS** *(Nover 3 overclocked)* | ~220–240 MHz *(stock 132 MHz)* | ~24 MB | **20.59 MMAC/s** *(baseline)* | **~0.93–1.66 tok/s** *(`v1.0`)* |
 | **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(stock)* | **22 MB** (`23,068,672` B, `errs=0`, checksum `0x338578C4`) | **48.14 MMAC/s** *(262,144,000 MACs in 5,445 ms, 178,433 ticks @ 32,768 Hz, `CX2=1` `SMLABB` — up from 35.54 MMAC/s / 7,375 ms)* | **1.60 tok/s** *(est. 15M-param @ ~30M MACs/tok; `v1.0` baseline 1.10 tok/s)* |
 
-> **Notes (`v2.1` Runtime, Speed Optimizations, Model & Training Specs):**
-> - **Architecture:** `35.93M` parameters (`35,926,528`; `dim=512`, `hidden_dim=1408`, `12` layers, `8` attention heads, `2` KV heads with 4:1 GQA, `V=4096` Byte-Level BPE tokenizer, `seq=256`, tied embeddings).
-> - **Quantization & Footprint (`NSQ4` / `Q4_0`):** `18` B per `32`-weight block (`uint16_t` FP16 scale + `16` packed nibble bytes = `0.5625` B/weight). `model_q4.bin.tns` is **`19.31 MiB`** (`20,252,716` B) + `50–53 KB` `tokenizer.bin.tns` (`54,236` B EN / `51,296` B FR), for a total estimated CX II RAM footprint of **`~20.44 MiB`** (`< 22 MiB` heap ceiling). Preloads into a single contiguous RAM block (`[RAM preload]`) with per-tensor RAM and flash-streaming fallbacks, and stays backwards-compatible with `v1.2` `NSQ8` (`model_q8.bin.tns`).
-> - **`v2.1` ARM926EJ-S Speed & Cache Optimizations (`nspire-llm/main.c`, `Makefile`):** `237,232` B `nspire_llm.tns` featuring:
->   - **Zero-Spill Pre-Widened 16-Bit `SMLABB`/`SMLABT` Kernels:** Quantized input vectors (`Q8Vec`) pre-widen activations into 32-byte-aligned `int16_t` lanes (`q16`) so `dot32_2row_q4`, `dot32_1row_q4`, and `dot32_1row_2vec_q4` load packed nibbles + paired `int16_t` activations directly into ARM registers (`144` `smlabb`/`smlabt` + `37` `smlal` instructions, 0 stack spills).
->   - **2-Token Batched Weight Reuse (`forward_batch2` / `matmul_q4_batch2`):** Reuses each quantized weight row across two tokens per pass during prompt prefill and speculative verification.
->   - **32-Byte L1 Cache-Line Alignment & Precomputed Tables:** `aligned32_alloc` across `RunState`, KV caches, quantized scratchpad, RoPE cos/sin tables, and the contiguous weight payload, plus precomputed `inv_sqrt_head` / `inv_dim` reciprocals (zero `sinf`/`cosf`/`sqrtf` per token) compiled with `-O3 -mcpu=arm926ej-s -mtune=arm926ej-s -fomit-frame-pointer -funroll-loops` on `main.c` (`-Os` on UI/CAS).
->   - **Static 16 KB STEM Suffix Speculative Decoder (`g_draft_tbl`):** Drafts common STEM suffixes (`Convert `, `<cas>diff(`, `<cas>integrate(`, `<cas>solve(`, `<plot>`, etc.) during greedy decoding and verifies in 2-token batches with bit-for-bit greedy equivalence.
-> - **TI-Nspire Native UI & Controls (`v2.1` in `ui.c`, `ui.h`, `cas_bridge.c`):** Per-turn KV cache reset (`kv_pos = 0` at every new prompt so each question gets the full `256`-token context window while keeping visual chat scrollback intact), hybrid `<cas>` symbolic CAS bridge (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex arithmetic, plus TI-OS `math.evalStr` in Lua), inline `<plot>` 150x76 RGB565 graphing with asymptote clamping, 26 custom 5x7 TI-Nspire math & French glyphs (`√ π Ω ° θ × ÷ ± ≤ ≥ ≠ ∞ ² ³ · → é è ê à â ç ù û î ô` + ASCII normalization), all 4 Scratchpad drop-down palettes (`π`, `trig`, `Ctrl+=`, `Book/Flag/Ctrl+×`) + direct `Ctrl` combos (`Ctrl+x²`, `Ctrl+eˣ`, `Ctrl+10ˣ`, `Ctrl+÷`), capacitive touchpad finger-sliding (`touchpad_scan()`), `DOC` quick-clear, `TAB` language switch + KV reset, `VAR` `<calc>`/`<cas>` inspection drawer, nested-`<calc>` loop guard, live `tok/s` telemetry, and crisp `0xFFFF`-on-`0x1B7D` dynamic `EN 37M` / `FR 37M` (`NSQ4`) header badges.
-> - **Training (`v2.1`):** `3.50B`-token WSD STEM pretraining (`53,400` steps) + **`v2.1` Stage 2 `Q4_0` STE-QAT SFT** (`280,000` STEM pairs + `20%` Stage-1 replay, `<= 220` tokens/pair, `1,400` steps cosine LR `3e-4 -> 1e-5` on RTX 4070; EN `val_loss=0.0002`, FR `val_loss=0.0004`).
+> **What's New in `v2.2` (`nspire-llm/cas_bridge.c`, `ui.c`, `main.c`, `Makefile` — `263,980` B `nspire_llm.tns`):**
+> - **Full Symbolic Integration + Native TI-OS CAS Hook (`cas_bridge.c`):**
+>   - **TI-OS CAS Priority Hook (`string(<expr>)`):** When hosted in an OS Lua context (`nl_lua_getstate() != NULL`), routes `<cas>...</cas>` through `math.evalStr("string(" + expr + ")")` first for exact OS radicals/identities (`sqrt(2)/2`), with automatic clean fallback to the embedded C CAS engine on standalone `.tns` launches or non-CAS calculators.
+>   - **Upgraded Embedded C Symbolic Integrator (`cas_integrate`):** Adds LIATE tabular/recursive **integration by parts** (`x^n*sin(ax+b)`, `x^n*cos(ax+b)`, `x^n*exp(ax+b)`, `x^n*ln(x)` — e.g. `integrate(x*sin(x), x) -> -x*cos(x) + sin(x)` and `integrate(x*exp(2*x), x) -> (2*x - 1)*exp(2*x)/4`), `1/(x^2 + a^2) -> atan(x/a)/a`, `sqrt(ax+b)`, linear substitution `f(a*x+b)`, and exact definite integrals `$F(b) - F(a)$` with Simpson fallback.
+> - **Interactive Full-Screen `<plot>` Viewer (`320x240` Trace, Root Finder & Zoom):** Press `Enter` or click when an inline `<plot>` bubble is visible to open full-screen graphing with live vertical trace crosshair (`Left`/`Right` or horizontal touchpad slide) + `[ZERO x=...]` root detection in the top HUD, `2x` / `0.5x` zoom around cursor (`+`/`Up` and `-`/`Down`), `TAB` gridlines/bounds toggle, and `ESC` return.
+> - **Export Session Notes & CAS Proofs (`Ctrl+S`):** Press `Ctrl+S` (or select `Export Chat (.tns)` in `MENU`) to write every user question, AI answer, `<calc>`/`<cas>` derivation, and `<plot>` domain to `/documents/nspire-llm/nAI_notes.txt.tns` with an on-screen confirmation toast.
+> - **Sliding 2-Turn KV Context Window:** Retains up to `64` anchor tokens from the immediately preceding turn (`user` + `result`) at the start of the `256`-token KV window while reserving `>= 192` fresh tokens for follow-up questions (`"what if current doubles?"`, `"now plot its derivative"`), with `DOC` wiping chat + KV + anchor completely.
+> - **Architecture, Quantization & `SMLABB` Engine (`v2.1` weights + `v2.2` C runtime):** `35.93M` Llama (`dim=512`, `hidden_dim=1408`, `12` layers, `8` heads, `2` KV heads, `V=4096`, `seq=256`), `NSQ4` `Q4_0` (`20,252,716` B / `19.31 MiB`, `~20.44 MiB` total RAM `< 22 MiB`), `144` `smlabb`/`smlabt` + `37` `smlal` zero-spill inner loop instructions, `forward_batch2` weight reuse, `32`-byte L1 alignment, static `16 KB` STEM speculative decoder, and all `v2.1` native RGB565 palettes/touchpad controls.
 > - Earlier CX CAS numbers (`20.59 MMAC/s`, `~0.93–1.66 tok/s`) were measured with **Nover 3 overclocking active (~220–240 MHz)** rather than stock 132 MHz.
 
-## `v2.1` Verified Neuro-Symbolic Tool-Calling & Runtime Parity Scorecard
+## `v2.2` Automated Host Tests & Parity Scorecard
 
-Verified directly on host C (`gcc -O2 -DNSPIRE_HOST_TEST`) executing exported `NSQ4` weights (`model_q4.bin.tns`) with **`forward_batch2()` + static 16 KB speculative decoding** (100% bit-for-bit greedy parity with single-token `forward()`, `[ALIGN OK]` 32-byte alignment):
+All checks compiled cleanly (`-Wall -Wextra`) and passed against exported `v2.1` `NSQ4` EN and FR checkpoints (`test_v22_host.c`):
 
-- **Autonomous `<cas>` Symbolic Calculus & Algebra (EN + FR):** `derivative of x^3 + 2x` -> `[CAS] diff(x^3 + 2*x, x) = 3*x^2 + 2`; `integral of x^2 from 0 to 3` -> `[CAS] integrate(x^2, x, 0, 3) = 9`; `solve x^2 - 5x + 6 = 0` -> `[CAS] solve(...)`.
-- **Autonomous Multi-Tag Complex Polar Conversion (EN + FR):** `polar form of 2+2i` / `forme polaire de 2+2i` -> emits both `[CAS] abs(2+2i) = 2.82843 (sqrt(8))` and `[CAS] angle(2+2i) = 45 deg (0.785398 rad)` cleanly inside one answer.
-- **Autonomous `<plot>` Inline Graphing (EN + FR):** `plot sin(x)/x` / `trace sin(x)/x` -> renders `[PLOT] y=sin(x)/x [-10, 10]` directly inside the chat bubble.
-- **`g = 9.81 m/s^2` Mechanics, Shorthand & SI Conversions (EN + FR):** `free fall distance in 3s (g = 9.81)` / `chute libre distance en 3s` -> `[CALC] 0.5 * 9.81 * 3^2 = 44.145`; `R = ? if V = 9 V, I = 30 mA` / `R = ? si U = 9 V, I = 30 mA` -> `[CALC] 9 / (30 / 1000) = 300`; `5v 500ma` / `how many watts for 5v at 500ma` -> exact Ohm's law & power outputs.
+- **Symbolic Integration Tests:** `integrate(x*sin(x), x) -> -x*cos(x) + sin(x)`, `integrate(x*exp(2*x), x) -> (2*x - 1)*exp(2*x)/4`, `integrate(x*cos(x), x) -> x*sin(x) + cos(x)`, `integrate(1/(x^2 + 4), x) -> atan(x/2)/2`, `integrate(sin(3*x + 1), x) -> -cos(3*x + 1)/3`, `integrate(sqrt(x), x) -> 2*x^(3/2)/3`, `integrate(x*ln(x), x) -> x^2*(2*ln(x) - 1)/4`, `integrate(x*sin(x), x, 0, pi) -> 3.14159`.
+- **Full-Screen `<plot>` Viewer & `Ctrl+S` Export:** Verified 320x240 trace `(x, y)` coordinates, bisection root finder (`x^2 - 4` zero at `x = 2`), 2x/0.5x zoom bounds around cursor, `UI_ACT_EXPORT` hotkey, and `.txt.tns` file contents (`[CAS]` + `[PLOT]` proof dump).
+- **Sliding 2-Turn KV Anchor + Full EN/FR `NSQ4` Parity:** Verified `anchor=38` (EN) / `anchor=33` (FR) `<= 64` tokens, `>= 192` fresh follow-up tokens, clean `DOC` wipe, `[ALIGN OK]` 32-byte alignment, and 100% bit-for-bit greedy parity with `forward()`.
 
-Examples on the Calculator (`v2.1`)
+Examples on the Calculator (`v2.2`)
 
 In the native `320x240` UI, `<calc>expr</calc>` blocks render as inline orange pills (`[ result > ]`), `<cas>expr</cas>` renders as cyan pills (`[ result > ]`), `<plot>expr</plot>` draws an inline graph, and pressing `VAR` toggles the inset derivation drawer (`C:` / `CAS:`):
 
@@ -80,7 +77,7 @@ Direct calculation (0 ms): [ 300 > ]
 
 What's in This Repo
 
-`nspire-llm/` — Pure-C `Q4_0` (`NSQ4`) + `Q8_0` (`NSQ8`) inference engine (`main.c`), hybrid symbolic `<cas>` + scientific real/complex evaluator (`cas_bridge.c`, `cas_bridge.h`), native `320x240` RGB565 rounded-bubble & `<plot>` graphing UI (`ui.c`, `ui.h`), and `Makefile` supporting `CX2=1` and `CX2=0`
+`nspire-llm/` — Pure-C `Q4_0` (`NSQ4`) + `Q8_0` (`NSQ8`) inference engine (`main.c`), hybrid TI-OS + embedded symbolic `<cas>` & LIATE integrator (`cas_bridge.c`, `cas_bridge.h`), native `320x240` RGB565 rounded-bubble & full-screen `<plot>` graphing UI (`ui.c`, `ui.h`), automated host unit tests (`test_v22_host.c`), and `Makefile` supporting `CX2=1` and `CX2=0`
 
 `nspire-bench/` — Small C benchmark measuring the calculator's contiguous `malloc()` RAM limit (+ checksum) and raw `INT8` `SMLABB` MatMul throughput (`nspire-bench/bench.c`)
 
@@ -88,13 +85,13 @@ What's in This Repo
 
 `trainer/` — Python training & export pipelines (`trainer/v20/` contains the `v2.0` `35.93M` architecture `model_v2.py`, WSD pretrainer `train_wsd_v2.py`, OOD-hardened STE-QAT EN/FR SFT scripts `sft_v2_en.py` / `sft_v2_fr.py`, and `Q4_0` packager `export_v20.py`; `trainer/v12/` and legacy `trainer/` scripts remain preserved)
 
-How to Install & Run (Prebuilt Zip — `v2.1`)
+How to Install & Run (Prebuilt Zip — `v2.2`)
 
-- **English `v2.1` (`nspire-llm-v2.1-en.zip`, `18.05 MiB` / `18,928,138` B)** and **French `v2.1` (`nspire-llm-v2.1-fr.zip`, `18.03 MiB` / `18,906,132` B)** each bundle the optimized `v2.1` `nspire_llm.tns` (`237,232` B), `bench.tns` (`88,124` B), and the newly trained `v2.1` `280K` `Q4_0` STE-QAT `model_q4.bin.tns` (`20,252,716` B / `19.31 MiB`) + `tokenizer.bin.tns` (`54,236` B EN / `51,296` B FR).
-- `nspire_llm.tns` automatically prefers `model_q4.bin.tns` (`37M` `Q4_0`) and remains backwards-compatible with `v1.2` `model_q8.bin.tns` (`18.4M` `Q8_0`).
+- **English `v2.2` (`nspire-llm-v2.2-en.zip`, `18.06 MiB` / `18,939,651` B)**, **French `v2.2` (`nspire-llm-v2.2-fr.zip`, `18.04 MiB` / `18,917,645` B)**, and **Dual-Language EN+FR `v2.2` (`nspire-llm-v2.2-en-fr.zip`, `35.93 MiB` / `37,678,419` B, pre-packed in `nspire-llm/`)** each bundle the upgraded `v2.2` `nspire_llm.tns` (`263,980` B), `bench.tns` (`88,124` B), and our `v2.1` `280K` `Q4_0` STE-QAT `model_q4.bin.tns` (`20,252,716` B / `19.31 MiB`) + `tokenizer.bin.tns`.
+- Upgrading from `v2.1`? Just overwrite `/documents/nspire-llm/nspire_llm.tns` with **`nspire_llm_v2.2.tns`** (your existing `model_q4.bin.tns` and `tokenizer.bin.tns` files work unchanged).
 
 1. Make sure Ndless is installed and active on your TI-Nspire CX / CX II CAS.
-2. Download `nspire-llm-v2.1-en.zip` and/or `nspire-llm-v2.1-fr.zip` from the Releases page and unzip on your computer.
+2. Download **`nspire-llm-v2.2-en-fr.zip`** (both languages in `nspire-llm/`), or **`nspire-llm-v2.2-en.zip`** / **`nspire-llm-v2.2-fr.zip`** from the Releases page and unzip on your computer.
 3. Choose **single-language** (root) or **dual-language** (`en/` + `fr/`) installation under `/documents/nspire-llm/` (using TI-Nspire Computer Link, nLink, or TILP):
 
 Option A — Single language (all 4 files in root):
@@ -123,13 +120,17 @@ Option B — Both English & French side-by-side (for `TAB` / `/lang` switching):
 
 4. Open `/documents/nspire-llm/nspire_llm.tns` on your calculator (`[1] English` or `[2] Francais` when both packs are present) and ask any math, physics, chemistry, electronics, CAS, plotting, or IPv4 question!
 
-Commands & `v2.1` UI Controls Inside the App
+Commands & `v2.2` UI Controls Inside the App
 
 `= <expr>` or `/calc <expr>` — Instant `0 ms` direct C scientific math evaluation (`+ - * / ^`, trig, `sqrt`, `ln`, `pi`, `e`)
 
-`= cas <expr>` or `cas <expr>` — Instant symbolic CAS evaluation (`solve()`, `diff()`, `integrate()`, `factor()`, `expand()`, `abs()`, `angle()`, complex numbers) displaying a cyan pill + `CAS:` drawer entry
+`= cas <expr>` or `cas <expr>` — Instant symbolic CAS evaluation (`solve()`, `diff()`, `integrate()`, LIATE by-parts integrals, `factor()`, `expand()`, `abs()`, `angle()`, complex numbers) displaying a cyan pill + `CAS:` drawer entry
 
 `= plot <expr[, xmin, xmax]>` or `plot <expr>` — Render a 150×76 RGB565 curve directly inside a chat bubble (default `[-10, 10]`, asymptote-clamped)
+
+`Enter` / Touchpad click (with empty input & visible plot) — Open interactive **full-screen `320x240` `<plot>` viewer** (`Left`/`Right` or horizontal touchpad slide = trace cursor + `[ZERO x=...]` root HUD, `+`/`-` or `Up`/`Down` = `2x`/`0.5x` zoom, `TAB` = toggle gridlines/bounds, `ESC` = back to chat)
+
+`Ctrl+S` (or `/export`) — Export full conversation, `<calc>`/`<cas>` proofs, and `<plot>` ranges to `/documents/nspire-llm/nAI_notes.txt.tns` with confirmation toast
 
 `trig` — Open 2×3 trig drop-down palette (`sin(`, `cos(`, `tan(`, `asin(`, `acos(`, `atan(`) with D-pad / Touchpad glide + `Enter`/`Click` insertion
 
@@ -149,7 +150,7 @@ Touchpad slide — Glide a finger vertically on the capacitive touchpad to scrol
 
 `TAB` (or `/lang en`, `/lang fr`) — Switch between English and French on the fly (when both `en/` and `fr/` packs are installed) and reset KV cache state cleanly
 
-`DOC` (or `/clear`) — Clear visual chat history and reset KV cache (`kv_pos = 0`)
+`DOC` (or `/clear`) — Clear visual chat history, sliding turn anchor, and KV cache (`kv_pos = 0`)
 
 `Up` / `Down` — Scroll the chat history; `Left` / `Right` — move the input cursor
 
@@ -205,7 +206,9 @@ What's Next
 
 [x] Ship **`v2.1`** (per-question `256`-token KV cache reset + native `<cas>` symbolic bridge + inline `<plot>` 150×76 graphing + 26 custom TI math/French 5×7 glyphs & all 4 Scratchpad palettes + capacitive touchpad sliding + autonomous `<cas>` & `<plot>` neuro-symbolic tool-calling via `280K`-pair `Q4_0` STE-QAT EN/FR models + ARM926EJ-S pre-widened 16-bit `SMLABB`/`SMLABT` 0-spill kernels, `forward_batch2` weight reuse, 32-byte L1 alignment, `-O3`/`-Os` flags, and static `16 KB` STEM speculative decoding)
 
-[ ] Benchmark live on-device `v2.1` `35.93M` `Q4_0` `tok/s` on physical TI-Nspire CX II-T CAS hardware
+[x] Ship **`v2.2`** pure-C runtime upgrade (full LIATE by-parts/arctan/definite symbolic integrator + TI-OS `string()` CAS hook + interactive full-screen 320×240 `<plot>` trace/root/zoom viewer + `Ctrl+S` `.txt.tns` session export + 64-token sliding 2-turn KV context window, verified cleanly with `test_v22_host.c` against existing `v2.1` `NSQ4` EN & FR weights)
+
+[ ] Benchmark live on-device `v2.2` `35.93M` `Q4_0` `tok/s` on physical TI-Nspire CX II-T CAS hardware
 
 [ ] Explore multi-turn conversation history & longer context windows within the `22 MiB` heap budget
 

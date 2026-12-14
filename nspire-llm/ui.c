@@ -1,5 +1,5 @@
 /*
- * nAI v2.1 — Native TI-Nspire 320x240 RGB565 Framebuffer Chat UI
+ * nAI v2.2 — Native TI-Nspire 320x240 RGB565 Framebuffer Chat UI
  *
  * Renders via libndls lcd_init(SCR_320x240_565) + lcd_blit(fb, SCR_320x240_565).
  * Features:
@@ -434,7 +434,7 @@ void ui_draw_splash(UIState *ui, const char *title,
     draw_round_rect(ui->fb, 32, 60, 48, 16, 2,
                     COL_BADGE_BG, COL_USER_BORDER, 0, LCD_H);
     draw_text(ui->fb, 47, 65, "nAI", COL_BADGE_TEXT, 0, LCD_H);
-    draw_text(ui->fb, 88, 65, title ? title : "v2.1", COL_HEADER_TEXT, 0, LCD_H);
+    draw_text(ui->fb, 88, 65, title ? title : "v2.2", COL_HEADER_TEXT, 0, LCD_H);
     fill_rect(ui->fb, 32, 82, 256, 1, COL_HEADER_BORDER, 0, LCD_H);
 
     if (line1) draw_text(ui->fb, 32, 96, line1, COL_AI_TEXT, 0, LCD_H);
@@ -819,6 +819,62 @@ static void plot_trim(char *s) {
     }
 }
 
+static int plot_sample_and_scale(const char *expr, double xmin, double xmax,
+                                 int n_pts, double *ys, uint8_t *valid,
+                                 double *out_ymin, double *out_ymax) {
+    if (n_pts < 2 || n_pts > LCD_W) return 0;
+    double sorted[LCD_W];
+    int n_valid = 0;
+
+    for (int i = 0; i < n_pts; i++) {
+        double xv = xmin + (xmax - xmin) * ((double)i / (double)(n_pts - 1));
+        int err = 0;
+        double yv = nspire_eval_expr(expr, xv, 1, &err);
+        if (err == 0 && isfinite(yv) && fabs(yv) < 1e6) {
+            ys[i] = yv;
+            valid[i] = 1;
+            sorted[n_valid++] = yv;
+        } else {
+            ys[i] = 0.0;
+            valid[i] = 0;
+        }
+    }
+    if (n_valid < 2) return 0;
+
+    for (int i = 0; i < n_valid; i++) {
+        for (int j = i + 1; j < n_valid; j++) {
+            if (sorted[j] < sorted[i]) {
+                double t = sorted[i];
+                sorted[i] = sorted[j];
+                sorted[j] = t;
+            }
+        }
+    }
+
+    double ymin = sorted[0];
+    double ymax = sorted[n_valid - 1];
+    if (n_valid >= 20) {
+        int p5 = n_valid / 20;
+        int p95 = n_valid - 1 - p5;
+        double robust_span = sorted[p95] - sorted[p5];
+        if (robust_span > 1e-9 && (ymax - ymin) > 6.0 * robust_span) {
+            ymin = sorted[p5] - 0.15 * robust_span;
+            ymax = sorted[p95] + 0.15 * robust_span;
+        }
+    }
+    if (fabs(ymax - ymin) < 1e-6) {
+        ymin -= 1.0;
+        ymax += 1.0;
+    } else {
+        double pad = 0.08 * (ymax - ymin);
+        ymin -= pad;
+        ymax += pad;
+    }
+    *out_ymin = ymin;
+    *out_ymax = ymax;
+    return 1;
+}
+
 int ui_msg_set_plot(UIState *ui, int idx, const char *spec) {
     if (!ui || idx < 0 || idx >= ui->msg_count || !spec) {
         return 0;
@@ -867,55 +923,9 @@ int ui_msg_set_plot(UIState *ui, int idx, const char *spec) {
 
     double ys[UI_PLOT_W];
     uint8_t valid[UI_PLOT_W];
-    double sorted[UI_PLOT_W];
-    int n_valid = 0;
-
-    for (int i = 0; i < UI_PLOT_W; i++) {
-        double xv = xmin + (xmax - xmin) * ((double)i / (double)(UI_PLOT_W - 1));
-        int err = 0;
-        double yv = nspire_eval_expr(parts[0], xv, 1, &err);
-        if (err == 0 && isfinite(yv) && fabs(yv) < 1e6) {
-            ys[i] = yv;
-            valid[i] = 1;
-            sorted[n_valid++] = yv;
-        } else {
-            ys[i] = 0.0;
-            valid[i] = 0;
-        }
-    }
-    if (n_valid < 2) {
+    double ymin = -1.0, ymax = 1.0;
+    if (!plot_sample_and_scale(parts[0], xmin, xmax, UI_PLOT_W, ys, valid, &ymin, &ymax)) {
         return 0;
-    }
-
-    /* Sort sample Y values to clamp asymptote spikes cleanly via 5th..95th pct span. */
-    for (int i = 0; i < n_valid; i++) {
-        for (int j = i + 1; j < n_valid; j++) {
-            if (sorted[j] < sorted[i]) {
-                double t = sorted[i];
-                sorted[i] = sorted[j];
-                sorted[j] = t;
-            }
-        }
-    }
-
-    double ymin = sorted[0];
-    double ymax = sorted[n_valid - 1];
-    if (n_valid >= 20) {
-        int p5 = n_valid / 20;
-        int p95 = n_valid - 1 - p5;
-        double robust_span = sorted[p95] - sorted[p5];
-        if (robust_span > 1e-9 && (ymax - ymin) > 6.0 * robust_span) {
-            ymin = sorted[p5] - 0.15 * robust_span;
-            ymax = sorted[p95] + 0.15 * robust_span;
-        }
-    }
-    if (fabs(ymax - ymin) < 1e-6) {
-        ymin -= 1.0;
-        ymax += 1.0;
-    } else {
-        double pad = 0.08 * (ymax - ymin);
-        ymin -= pad;
-        ymax += pad;
     }
 
     snprintf(m->plot.expr, sizeof(m->plot.expr), "%.71s", parts[0]);
@@ -1306,7 +1316,7 @@ typedef struct {
     int         toggle_var;    /* 1 to toggle show_calc_drawer */
 } MenuItem;
 
-#define UI_MENU_ITEMS 11
+#define UI_MENU_ITEMS 12
 
 static const MenuItem MENU_EN[UI_MENU_ITEMS] = {
     {"Ohm: R = ? if V = , I = ",   "R = ? if V = , I = ", 13, UI_ACT_NONE,        0},
@@ -1318,6 +1328,7 @@ static const MenuItem MENU_EN[UI_MENU_ITEMS] = {
     {"Run /demo prompt",           NULL,                 -1, UI_ACT_DEMO,        0},
     {"Toggle calc drawer [VAR]",   NULL,                 -1, UI_ACT_NONE,        1},
     {"Switch EN / FR [TAB]",       NULL,                 -1, UI_ACT_SWITCH_LANG, 0},
+    {"Export Chat (.tns) [Ctrl+S]",NULL,                 -1, UI_ACT_EXPORT,      0},
     {"Clear chat history [DOC]",   NULL,                 -1, UI_ACT_CLEAR,       0},
     {"Exit nAI",                   NULL,                 -1, UI_ACT_QUIT,        0}
 };
@@ -1332,6 +1343,7 @@ static const MenuItem MENU_FR[UI_MENU_ITEMS] = {
     {"Lancer /demo",               NULL,                 -1, UI_ACT_DEMO,        0},
     {"D\x90" "tails calcul [VAR]", NULL,                 -1, UI_ACT_NONE,        1},
     {"Changer FR / EN [TAB]",      NULL,                 -1, UI_ACT_SWITCH_LANG, 0},
+    {"Exporter (.tns) [Ctrl+S]",   NULL,                 -1, UI_ACT_EXPORT,      0},
     {"Effacer discussion [DOC]",   NULL,                 -1, UI_ACT_CLEAR,       0},
     {"Quitter nAI",                NULL,                 -1, UI_ACT_QUIT,        0}
 };
@@ -1347,7 +1359,7 @@ static void render_header(UIState *ui) {
     fill_rect(ui->fb, 0, 0, LCD_W, HEADER_H - 1, COL_HEADER_BG, 0, HEADER_H);
     fill_rect(ui->fb, 0, HEADER_H - 1, LCD_W, 1, COL_HEADER_BORDER, 0, HEADER_H);
 
-    draw_text(ui->fb, 6, 6, "nAI v2.1", COL_HEADER_TEXT, 0, HEADER_H);
+    draw_text(ui->fb, 6, 6, "nAI v2.2", COL_HEADER_TEXT, 0, HEADER_H);
 
     int badge_w = (int)strlen(ui->lang_badge) * FONT_CELL_W + 8;
     if (badge_w < 20) badge_w = 20;
@@ -1434,9 +1446,9 @@ static void render_menu_overlay(UIState *ui) {
     fill_rect(ui->fb, mx + 6, my + 18, mw - 12, 1, COL_HEADER_BORDER, 0, LCD_H);
 
     for (int i = 0; i < UI_MENU_ITEMS; i++) {
-        int ry = my + 24 + i * 16;
+        int ry = my + 22 + i * 15;
         if (i == ui->menu_sel) {
-            draw_round_rect(ui->fb, mx + 6, ry - 2, mw - 12, 14, 2,
+            draw_round_rect(ui->fb, mx + 6, ry - 2, mw - 12, 13, 2,
                             COL_USER_BG, COL_USER_BORDER, 0, LCD_H);
         }
         draw_text(ui->fb, mx + 12, ry + 1, menu_label(ui->is_fr, i),
@@ -1589,7 +1601,285 @@ static void render_popup_grid(UIState *ui) {
     }
 }
 
+/* =========================================================================
+ * Interactive Full-Screen <plot> Viewer (320x240 Trace, Zoom & Root HUD)
+ * ========================================================================= */
+
+void ui_show_toast(UIState *ui, const char *msg) {
+    if (!ui || !msg) return;
+    snprintf(ui->toast_text, sizeof(ui->toast_text), "%s", msg);
+    ui->toast_frames = 140;
+}
+
+void ui_plot_viewer_trace(UIState *ui, int cursor_px) {
+    if (!ui || !ui->plot_view.active) return;
+    UIPlotViewer *pv = &ui->plot_view;
+    if (cursor_px < 0) cursor_px = 0;
+    if (cursor_px >= LCD_W) cursor_px = LCD_W - 1;
+    pv->cursor_px = cursor_px;
+
+    double dx_pix = (pv->xmax - pv->xmin) / (double)(LCD_W - 1);
+    double xv = pv->xmin + dx_pix * (double)cursor_px;
+    int err = 0;
+    double yv = nspire_eval_expr(pv->expr, xv, 1, &err);
+    pv->trace_x = xv;
+    pv->trace_y = yv;
+    pv->trace_valid = (err == 0 && isfinite(yv)) ? 1 : 0;
+    pv->near_root = 0;
+    pv->root_x = 0.0;
+
+    if (pv->trace_valid) {
+        double yspan = fabs(pv->ymax - pv->ymin);
+        if (yspan < 1e-9) yspan = 1.0;
+        double xL = xv - 1.5 * dx_pix;
+        double xR = xv + 1.5 * dx_pix;
+        int eL = 0, eR = 0;
+        double yL = nspire_eval_expr(pv->expr, xL, 1, &eL);
+        double yR = nspire_eval_expr(pv->expr, xR, 1, &eR);
+        if (!eL && !eR && isfinite(yL) && isfinite(yR) && yL * yR <= 0.0) {
+            double a = xL, b = xR, fa = yL;
+            for (int it = 0; it < 16; it++) {
+                double mid = 0.5 * (a + b);
+                int em = 0;
+                double fm = nspire_eval_expr(pv->expr, mid, 1, &em);
+                if (em || !isfinite(fm)) break;
+                if (fa * fm <= 0.0) { b = mid; } else { a = mid; fa = fm; }
+            }
+            pv->near_root = 1;
+            pv->root_x = 0.5 * (a + b);
+        } else if (fabs(yv) < 0.025 * yspan) {
+            pv->near_root = 1;
+            pv->root_x = xv;
+        }
+    }
+}
+
+int ui_open_plot_viewer(UIState *ui, const char *expr, double xmin, double xmax) {
+    if (!ui || !expr || expr[0] == '\0') return 0;
+    if (xmax <= xmin) { xmin = -10.0; xmax = 10.0; }
+
+    double ys[LCD_W];
+    uint8_t valid[LCD_W];
+    double ymin = -1.0, ymax = 1.0;
+    if (!plot_sample_and_scale(expr, xmin, xmax, LCD_W, ys, valid, &ymin, &ymax)) {
+        return 0;
+    }
+
+    UIPlotViewer *pv = &ui->plot_view;
+    memset(pv, 0, sizeof(*pv));
+    snprintf(pv->expr, sizeof(pv->expr), "%.71s", expr);
+    pv->xmin = xmin;
+    pv->xmax = xmax;
+    pv->ymin = ymin;
+    pv->ymax = ymax;
+    pv->show_grid = 1;
+    pv->coord_mode = 0;
+    pv->active = 1;
+    ui->menu_open = 0;
+    ui->popup_mode = UI_POPUP_NONE;
+    ui_plot_viewer_trace(ui, LCD_W / 2);
+    return 1;
+}
+
+void ui_plot_viewer_zoom(UIState *ui, double factor) {
+    if (!ui || !ui->plot_view.active || factor <= 0.0) return;
+    UIPlotViewer *pv = &ui->plot_view;
+    double cx = pv->trace_valid ? pv->trace_x : (0.5 * (pv->xmin + pv->xmax));
+    double half_w = 0.5 * (pv->xmax - pv->xmin) * factor;
+    if (half_w < 1e-5) half_w = 1e-5;
+    if (half_w > 1e6)  half_w = 1e6;
+
+    double new_xmin = cx - half_w;
+    double new_xmax = cx + half_w;
+    double ys[LCD_W];
+    uint8_t valid[LCD_W];
+    double ymin = pv->ymin, ymax = pv->ymax;
+    if (plot_sample_and_scale(pv->expr, new_xmin, new_xmax, LCD_W, ys, valid, &ymin, &ymax)) {
+        pv->xmin = new_xmin;
+        pv->xmax = new_xmax;
+        pv->ymin = ymin;
+        pv->ymax = ymax;
+        ui_plot_viewer_trace(ui, LCD_W / 2);
+    }
+}
+
+void ui_plot_viewer_close(UIState *ui) {
+    if (!ui) return;
+    ui->plot_view.active = 0;
+}
+
+int ui_open_latest_plot(UIState *ui) {
+    if (!ui) return 0;
+    for (int i = ui->msg_count - 1; i >= 0; i--) {
+        if (ui->msgs[i].is_ai && ui->msgs[i].plot.active) {
+            return ui_open_plot_viewer(ui, ui->msgs[i].plot.expr,
+                                       ui->msgs[i].plot.xmin,
+                                       ui->msgs[i].plot.xmax);
+        }
+    }
+    return 0;
+}
+
+static void render_plot_viewer(UIState *ui) {
+    const UIPlotViewer *pv = &ui->plot_view;
+    const int top_h = 24;
+    const int bot_y = 224;
+    const int gh = bot_y - top_h; /* 200 px */
+
+    for (int i = 0; i < LCD_W * LCD_H; i++) {
+        ui->fb[i] = COL_DRAWER_BG;
+    }
+
+    /* Top HUD bar */
+    fill_rect(ui->fb, 0, 0, LCD_W, top_h - 1, COL_HEADER_BG, 0, top_h);
+    fill_rect(ui->fb, 0, top_h - 1, LCD_W, 1, COL_HEADER_BORDER, 0, top_h);
+
+    char pexpr[80], hud1[64], hud2[64];
+    ui_pretty_print_math(pv->expr, pexpr, sizeof(pexpr));
+    snprintf(hud1, sizeof(hud1), "y=%.24s", pexpr);
+    draw_text(ui->fb, 6, 3, hud1, COL_CAS_PILL_TEXT, 0, top_h);
+
+    if (pv->near_root) {
+        char rs[20], zbuf[32];
+        nspire_format_num(pv->root_x, rs, sizeof(rs));
+        snprintf(zbuf, sizeof(zbuf), "[ZERO x=%.12s]", rs);
+        int zw = text_display_len(zbuf) * FONT_CELL_W;
+        draw_text(ui->fb, LCD_W - zw - 6, 3, zbuf, 0x07E0, 0, top_h);
+    }
+
+    if (pv->coord_mode == 0) {
+        char xs[20], ys[20];
+        nspire_format_num(pv->trace_x, xs, sizeof(xs));
+        if (pv->trace_valid) {
+            nspire_format_num(pv->trace_y, ys, sizeof(ys));
+        } else {
+            snprintf(ys, sizeof(ys), "ERR");
+        }
+        snprintf(hud2, sizeof(hud2), "x=%.14s  y=%.14s", xs, ys);
+    } else {
+        char x0s[16], x1s[16], y0s[16], y1s[16];
+        nspire_format_num(pv->xmin, x0s, sizeof(x0s));
+        nspire_format_num(pv->xmax, x1s, sizeof(x1s));
+        nspire_format_num(pv->ymin, y0s, sizeof(y0s));
+        nspire_format_num(pv->ymax, y1s, sizeof(y1s));
+        snprintf(hud2, sizeof(hud2), "X[%.9s,%.9s] Y[%.9s,%.9s]", x0s, x1s, y0s, y1s);
+    }
+    draw_text(ui->fb, 6, 13, hud2, COL_HEADER_TEXT, 0, top_h);
+
+    /* Optional dynamic gridlines */
+    if (pv->show_grid) {
+        for (int gx = 1; gx < 8; gx++) {
+            int x = (LCD_W * gx) / 8;
+            for (int yy = top_h; yy < bot_y; yy++) {
+                ui->fb[yy * LCD_W + x] = COL_PLOT_GRID;
+            }
+        }
+        for (int gy = 1; gy < 5; gy++) {
+            int y = top_h + (gh * gy) / 5;
+            fill_span(ui->fb, y, 0, LCD_W - 1, COL_PLOT_GRID, top_h, bot_y);
+        }
+    }
+
+    /* X (y=0) and Y (x=0) axes + dynamic tick marks */
+    int zy = -1, zx = -1;
+    if (pv->ymin <= 0.0 && pv->ymax >= 0.0) {
+        double yn = (0.0 - pv->ymin) / (pv->ymax - pv->ymin);
+        zy = top_h + (int)round((double)(gh - 1) * (1.0 - yn));
+        if (zy >= top_h && zy < bot_y) {
+            fill_span(ui->fb, zy, 0, LCD_W - 1, COL_PLOT_AXIS, top_h, bot_y);
+        }
+    }
+    if (pv->xmin <= 0.0 && pv->xmax >= 0.0) {
+        double xn = (0.0 - pv->xmin) / (pv->xmax - pv->xmin);
+        zx = (int)round((double)(LCD_W - 1) * xn);
+        if (zx >= 0 && zx < LCD_W) {
+            for (int yy = top_h; yy < bot_y; yy++) {
+                ui->fb[yy * LCD_W + zx] = COL_PLOT_AXIS;
+            }
+        }
+    }
+    if (zy >= top_h && zy < bot_y) {
+        for (int gx = 1; gx < 8; gx++) {
+            int tx = (LCD_W * gx) / 8;
+            for (int dy = -2; dy <= 2; dy++) {
+                int y = zy + dy;
+                if (y >= top_h && y < bot_y) ui->fb[y * LCD_W + tx] = COL_HEADER_BORDER;
+            }
+        }
+    }
+    if (zx >= 0 && zx < LCD_W) {
+        for (int gy = 1; gy < 5; gy++) {
+            int ty = top_h + (gh * gy) / 5;
+            fill_span(ui->fb, ty, zx - 2, zx + 2, COL_HEADER_BORDER, top_h, bot_y);
+        }
+    }
+
+    /* Curve segments sampled across full 320px width */
+    double ys[LCD_W];
+    double span = pv->ymax - pv->ymin;
+    if (fabs(span) < 1e-12) span = 1.0;
+    int prev_x = -1, prev_y = -1;
+    for (int i = 0; i < LCD_W; i++) {
+        double xv = pv->xmin + (pv->xmax - pv->xmin) * ((double)i / (double)(LCD_W - 1));
+        int err = 0;
+        ys[i] = nspire_eval_expr(pv->expr, xv, 1, &err);
+        if (err != 0 || !isfinite(ys[i])) {
+            prev_x = -1;
+            prev_y = -1;
+            continue;
+        }
+        double norm = (ys[i] - pv->ymin) / span;
+        if (norm < -0.15 || norm > 1.15) {
+            prev_x = -1;
+            prev_y = -1;
+            continue;
+        }
+        int cur_y = top_h + (int)round((double)(gh - 1) * (1.0 - norm));
+        if (prev_x >= 0) {
+            int dy = cur_y - prev_y;
+            if (dy < 0) dy = -dy;
+            if (dy <= gh / 2) {
+                draw_line_clipped(ui->fb, prev_x, prev_y, i, cur_y, COL_PLOT_CURVE,
+                                  0, LCD_W, top_h, bot_y);
+            }
+        } else if (cur_y >= top_h && cur_y < bot_y) {
+            ui->fb[cur_y * LCD_W + i] = COL_PLOT_CURVE;
+        }
+        prev_x = i;
+        prev_y = cur_y;
+    }
+
+    /* Vertical trace crosshair & highlighted curve dot */
+    int cx = pv->cursor_px;
+    if (cx < 0) cx = 0;
+    if (cx >= LCD_W) cx = LCD_W - 1;
+    for (int yy = top_h; yy < bot_y; yy += 2) {
+        ui->fb[yy * LCD_W + cx] = 0xFFE0;
+    }
+    if (pv->trace_valid) {
+        double norm = (pv->trace_y - pv->ymin) / span;
+        int cy = top_h + (int)round((double)(gh - 1) * (1.0 - norm));
+        if (cy >= top_h && cy < bot_y) {
+            fill_rect(ui->fb, cx - 2, cy - 2, 5, 5, 0xFFE0, top_h, bot_y);
+        }
+    }
+
+    /* Bottom controls bar */
+    fill_rect(ui->fb, 0, bot_y, LCD_W, 1, COL_HEADER_BORDER, bot_y, LCD_H);
+    fill_rect(ui->fb, 0, bot_y + 1, LCD_W, LCD_H - bot_y - 1, COL_INPUT_BG, bot_y, LCD_H);
+    draw_text(ui->fb, 6, bot_y + 5,
+              "</> Trace  +/- Zoom  TAB Grid  ESC Back",
+              COL_AI_TEXT, bot_y, LCD_H);
+}
+
 void ui_render(UIState *ui) {
+    if (ui->plot_view.active) {
+        render_plot_viewer(ui);
+        ui->frame_count++;
+        lcd_blit(ui->fb, SCR_320x240_565);
+        return;
+    }
+
     /* 1. Fill background */
     for (int i = 0; i < LCD_W * LCD_H; i++) {
         ui->fb[i] = COL_BG;
@@ -1635,13 +1925,29 @@ void ui_render(UIState *ui) {
                   CHAT_TOP, CHAT_BOTTOM);
     }
 
-    /* 4. Header, Input Bar, Optional STEM Menu or Math Popup Overlay */
+    /* 4. Header, Input Bar, Optional STEM Menu, Popup, or Toast Banner */
     render_header(ui);
     render_input_bar(ui);
     if (ui->menu_open) {
         render_menu_overlay(ui);
     } else if (ui->popup_mode != UI_POPUP_NONE) {
         render_popup_grid(ui);
+    }
+    if (ui->toast_frames > 0 && ui->toast_text[0] != '\0') {
+        int tlen = (int)strlen(ui->toast_text);
+        int max_c = (LCD_W - 28) / FONT_CELL_W;
+        const char *tptr = ui->toast_text;
+        if (tlen > max_c) {
+            tptr += (tlen - max_c);
+            tlen = max_c;
+        }
+        int tw = tlen * FONT_CELL_W + 12;
+        if (tw < 80) tw = 80;
+        int tx = (LCD_W - tw) / 2;
+        int ty = CHAT_BOTTOM - 22;
+        draw_round_rect(ui->fb, tx, ty, tw, 17, 3,
+                        COL_CAS_PILL_BG, COL_CAS_PILL_BORDER, 0, LCD_H);
+        draw_text(ui->fb, tx + 6, ty + 5, tptr, COL_CAS_PILL_TEXT, 0, LCD_H);
     }
 
     ui->frame_count++;
@@ -1671,7 +1977,7 @@ static int poll_ascii_char(int shift, int ctrl) {
     if (isKeyPressed(KEY_NSPIRE_P)) return shift ? 'P' : 'p';
     if (isKeyPressed(KEY_NSPIRE_Q)) return shift ? 'Q' : 'q';
     if (isKeyPressed(KEY_NSPIRE_R)) return shift ? 'R' : 'r';
-    if (isKeyPressed(KEY_NSPIRE_S)) return shift ? 'S' : 's';
+    if (isKeyPressed(KEY_NSPIRE_S)) return ctrl ? 0 : (shift ? 'S' : 's');
     if (isKeyPressed(KEY_NSPIRE_T)) return shift ? 'T' : 't';
     if (isKeyPressed(KEY_NSPIRE_U)) return shift ? 'U' : 'u';
     if (isKeyPressed(KEY_NSPIRE_V)) return shift ? 'V' : 'v';
@@ -1798,7 +2104,15 @@ static void poll_touchpad_slide(UIState *ui, int cur_click, int *dirty, UIAction
             int abs_dx = (dx < 0) ? -dx : dx;
             int abs_dy = (dy < 0) ? -dy : dy;
             if (abs_dx + abs_dy >= 4) {
-                if (ui->menu_open) {
+                if (ui->plot_view.active) {
+                    accum_x += dx;
+                    int px = (accum_x * (LCD_W / 2)) / (int)info->width;
+                    if (px != 0) {
+                        accum_x -= (px * (int)info->width) / (LCD_W / 2);
+                        ui_plot_viewer_trace(ui, ui->plot_view.cursor_px + px);
+                        *dirty = 1;
+                    }
+                } else if (ui->menu_open) {
                     int step_y = (int)info->height / 9;
                     if (step_y < 20) step_y = 20;
                     accum_y += dy;
@@ -1870,13 +2184,17 @@ static void poll_touchpad_slide(UIState *ui, int cur_click, int *dirty, UIAction
                         ((int)tp.y > (int)info->height / 4) &&
                         ((int)tp.y < ((int)info->height * 3) / 4);
         if (in_center) {
-            if (ui->menu_open) {
+            if (ui->plot_view.active) {
+                /* Center click closes full-screen plot or confirms in other views. */
+            } else if (ui->menu_open) {
                 int sel = ui->menu_sel;
                 ui->menu_open = 0;
                 ui_select_menu_item(ui, sel, out_act);
                 *dirty = 1;
             } else if (ui->popup_mode != UI_POPUP_NONE) {
                 ui_popup_confirm(ui);
+                *dirty = 1;
+            } else if (ui->input_len == 0 && ui_open_latest_plot(ui)) {
                 *dirty = 1;
             }
         }
@@ -1892,8 +2210,9 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     static int prev_trig = 0, prev_cat = 0, prev_flag = 0, prev_pi = 0;
     static int prev_eexp = 0, prev_tenx = 0, prev_squ = 0;
     static int prev_ii = 0, prev_cdiv = 0, prev_frac = 0;
-    static int prev_cequ = 0, prev_cmul = 0;
-    static int wait_div_release = 0, wait_equ_release = 0, wait_mul_release = 0;
+    static int prev_cequ = 0, prev_cmul = 0, prev_cs = 0;
+    static int prev_plus = 0, prev_minus = 0;
+    static int wait_div_release = 0, wait_equ_release = 0, wait_mul_release = 0, wait_s_release = 0;
     static int prev_char = 0;
     static int hold_ticks = 0;
 
@@ -1922,25 +2241,88 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     int cur_tenx = isKeyPressed(KEY_NSPIRE_TENX) ? 1 : 0;
     int cur_squ = isKeyPressed(KEY_NSPIRE_SQU) ? 1 : 0;
     int cur_ii = isKeyPressed(KEY_NSPIRE_II) ? 1 : 0;
+    int cur_plus = isKeyPressed(KEY_NSPIRE_PLUS) ? 1 : 0;
+    int cur_minus = (isKeyPressed(KEY_NSPIRE_MINUS) || isKeyPressed(KEY_NSPIRE_NEGATIVE)) ? 1 : 0;
     int raw_div = isKeyPressed(KEY_NSPIRE_DIVIDE) ? 1 : 0;
     int raw_equ = isKeyPressed(KEY_NSPIRE_EQU) ? 1 : 0;
     int raw_mul = isKeyPressed(KEY_NSPIRE_MULTIPLY) ? 1 : 0;
+    int raw_s   = isKeyPressed(KEY_NSPIRE_S) ? 1 : 0;
     int cur_cdiv = (cur_ctrl && raw_div) ? 1 : 0;
     int cur_cequ = (cur_ctrl && raw_equ) ? 1 : 0;
     int cur_cmul = (cur_ctrl && raw_mul) ? 1 : 0;
+    int cur_cs   = (cur_ctrl && raw_s) ? 1 : 0;
     int cur_frac = isKeyPressed(KEY_NSPIRE_FRAC) ? 1 : 0;
     if (!raw_div) wait_div_release = 0;
     if (!raw_equ) wait_equ_release = 0;
     if (!raw_mul) wait_mul_release = 0;
+    if (!raw_s)   wait_s_release = 0;
     int cur_char = poll_ascii_char(cur_shift, cur_ctrl);
     if ((wait_div_release && raw_div) ||
         (wait_equ_release && raw_equ) ||
-        (wait_mul_release && raw_mul)) {
+        (wait_mul_release && raw_mul) ||
+        (wait_s_release   && raw_s)) {
         cur_char = 0;
     }
 
     int dirty = mod_changed;
     UIAction act = UI_ACT_NONE;
+
+    if (ui->toast_frames > 0) {
+        ui->toast_frames--;
+        if (ui->toast_frames == 0) {
+            ui->toast_text[0] = '\0';
+            dirty = 1;
+        }
+    }
+
+    if (ui->plot_view.active) {
+        if (cur_esc && !prev_esc) {
+            ui_plot_viewer_close(ui);
+            dirty = 1;
+        } else if (cur_tab && !prev_tab) {
+            ui->plot_view.show_grid = !ui->plot_view.show_grid;
+            ui->plot_view.coord_mode = !ui->plot_view.coord_mode;
+            dirty = 1;
+        } else if ((cur_plus && !prev_plus) || (cur_up && !prev_up)) {
+            ui_plot_viewer_zoom(ui, 0.5);
+            dirty = 1;
+        } else if ((cur_minus && !prev_minus) || (cur_down && !prev_down)) {
+            ui_plot_viewer_zoom(ui, 2.0);
+            dirty = 1;
+        } else if (cur_left) {
+            int step = (!prev_left) ? 2 : ((hold_ticks >= 10) ? 5 : 0);
+            if (step > 0) {
+                ui_plot_viewer_trace(ui, ui->plot_view.cursor_px - step);
+                dirty = 1;
+            }
+        } else if (cur_right) {
+            int step = (!prev_right) ? 2 : ((hold_ticks >= 10) ? 5 : 0);
+            if (step > 0) {
+                ui_plot_viewer_trace(ui, ui->plot_view.cursor_px + step);
+                dirty = 1;
+            }
+        }
+        poll_touchpad_slide(ui, cur_click, &dirty, &act);
+        if ((cur_left && prev_left) || (cur_right && prev_right)) {
+            hold_ticks++;
+        } else {
+            hold_ticks = 0;
+        }
+        prev_var = cur_var; prev_menu = cur_menu; prev_tab = cur_tab; prev_doc = cur_doc;
+        prev_esc = cur_esc; prev_enter = cur_enter; prev_click = cur_click;
+        prev_up = cur_up; prev_down = cur_down; prev_left = cur_left; prev_right = cur_right;
+        prev_plus = cur_plus; prev_minus = cur_minus; prev_cs = cur_cs; prev_char = 0;
+        if (dirty) ui_render(ui);
+        msleep(15);
+        return UI_ACT_NONE;
+    }
+
+    if (cur_cs && !prev_cs) {
+        wait_s_release = 1;
+        ui->menu_open = 0;
+        ui->popup_mode = UI_POPUP_NONE;
+        act = UI_ACT_EXPORT;
+    }
 
     if (cur_var && !prev_var) {
         ui->show_calc_drawer = !ui->show_calc_drawer;
@@ -2094,6 +2476,13 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
             }
         }
 
+        if (((cur_enter && !prev_enter) || (cur_click && !prev_click)) &&
+            ui->input_len == 0 && act == UI_ACT_NONE) {
+            if (ui_open_latest_plot(ui)) {
+                dirty = 1;
+            }
+        }
+
         if (cur_enter && !prev_enter && ui->input_len > 0) {
             snprintf(out_prompt, out_cap, "%s", ui->input);
             ui->input_len = 0;
@@ -2165,6 +2554,9 @@ UIAction ui_poll_input(UIState *ui, char *out_prompt, size_t out_cap) {
     prev_cdiv = cur_cdiv;
     prev_cequ = cur_cequ;
     prev_cmul = cur_cmul;
+    prev_cs = cur_cs;
+    prev_plus = cur_plus;
+    prev_minus = cur_minus;
     prev_frac = cur_frac;
     prev_char = cur_char;
 

@@ -1,14 +1,14 @@
 /*
- * nAI v2.1 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
+ * nAI v2.2 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
  *
  * Architecture & Hardware Target:
  *   - Runs natively offline on TI-Nspire CX / CX II CAS (32-bit ARM926EJ-S,
  *     no hardware FPU, ~22–24 MB max contiguous malloc(), 32,768 Hz crystal timer).
  *   - Supports 4-bit Q4_0 ("NSQ4" v1: 18 B per 32-weight block = fp16 scale +
- *     16 packed nibbles) for ~35.93M-param v2.0/v2.1 models, plus full
+ *     16 packed nibbles) for ~35.93M-param v2.0–v2.2 models, plus full
  *     backwards compatibility with 8-bit Q8_0 ("NSQ8" v1) v1.2 models.
  *
- * v2.1 Speed Optimizations:
+ * v2.2 Speed & Runtime Capabilities:
  *   1. 32-byte ARM926EJ-S cache-line alignment across all weight tensors,
  *      activations, quantized scratch vectors, KV caches, and RoPE tables, plus
  *      precomputed inv_sqrt_head and inv_dim constants at startup.
@@ -17,6 +17,9 @@
  *      weight-reuse kernels (matmul_q4_batch2 / forward_batch2).
  *   3. Exact-greedy STEM N-gram / suffix speculative decoding (~16 KB static
  *      draft table) + 2-token batched prompt prefill.
+ *   4. Native TI-OS CAS hook + upgraded C symbolic integrator (LIATE by parts,
+ *      arctan/sqrt, definite F(b)-F(a)), interactive 320x240 <plot> viewer,
+ *      Ctrl+S session export, and 64-token sliding 2-turn KV context retention.
  */
 
 #if !defined(NSPIRE_HOST_TEST)
@@ -43,6 +46,8 @@
 #define LEGACY_MODEL_Q4_PATH  "/documents/nspire-llm/model_q4.bin.tns"
 #define LEGACY_MODEL_Q8_PATH  "/documents/nspire-llm/model_q8.bin.tns"
 #define LEGACY_TOKENIZER_PATH "/documents/nspire-llm/tokenizer.bin.tns"
+#define EXPORT_NOTES_PATH     "/documents/nspire-llm/nAI_notes.txt.tns"
+#define ANCHOR_MAX_TOKENS     64
 
 #define Q8_MAGIC        0x3851534E /* "NSQ8" */
 #define Q8_VERSION      1
@@ -1210,7 +1215,7 @@ static void matmul_q8(float * __restrict out,
 }
 
 /*
- * Zero-spill ARMv5TE DSP Q4_0 signed nibble dot-product kernels (v2.1).
+ * Zero-spill ARMv5TE DSP Q4_0 signed nibble dot-product kernels (v2.2).
  * Computes sum((u_i - 8) * x_i) = sum(u_i * x_i) - 8 * sum(x_i) seeded with
  * acc = -x_sum8. Processes 4 weights per loop iteration using 16-bit halfword
  * nibble loads (ldrh) + 32-bit packed INT16 activation loads (ldr) and
@@ -2732,12 +2737,128 @@ static int emit_predicted_token(Model *m, RunState *s, const Tokenizer *tok,
                                gen_count, timer, aborted);
 }
 
+/* =========================================================================
+ * Sliding 2-Turn KV Anchor & Session Export (/documents/nspire-llm/nAI_notes.txt.tns)
+ * ========================================================================= */
+
+typedef struct {
+    int  valid;
+    int  tokens[ANCHOR_MAX_TOKENS];
+    int  n_tokens;
+    char user_text[160];
+    char assistant_text[160];
+} TurnAnchor;
+
+static TurnAnchor g_turn_anchor;
+static int        g_last_prompt_tokens = 0;
+
+static void reset_turn_anchor(void) {
+    memset(&g_turn_anchor, 0, sizeof(g_turn_anchor));
+}
+
+/* Flatten UIMsg text + inline calc/cas pills into clean plain ASCII. */
+static void format_msg_plain_ascii(const UIMsg *m, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!m) return;
+
+    char expanded[UI_MSG_MAX_TEXT * 2];
+    size_t pos = 0;
+    for (int i = 0; i < m->text_len && pos + 2 < sizeof(expanded); i++) {
+        unsigned char c = (unsigned char)m->text[i];
+        if (c >= UI_CALC_MARKER_BASE && c < UI_CALC_MARKER_BASE + UI_MAX_CALCS_PER_MSG) {
+            int slot = (int)c - UI_CALC_MARKER_BASE;
+            if (slot >= 0 && slot < m->n_calcs) {
+                int w = snprintf(expanded + pos, sizeof(expanded) - pos, "%s",
+                                 m->calcs[slot].result);
+                if (w > 0) {
+                    size_t add = (size_t)w;
+                    if (pos + add >= sizeof(expanded)) add = sizeof(expanded) - pos - 1;
+                    pos += add;
+                }
+            }
+        } else if (c != UI_CALC_PENDING_MARKER) {
+            expanded[pos++] = (char)c;
+        }
+    }
+    expanded[pos] = '\0';
+    ui_normalize_to_ascii(expanded, out, cap);
+}
+
+static void save_turn_anchor(const Tokenizer *tok, const char *user_ascii, const UIMsg *ai_msg) {
+    if (!tok || !user_ascii || user_ascii[0] == '\0' || !ai_msg) return;
+
+    char ans_ascii[320];
+    format_msg_plain_ascii(ai_msg, ans_ascii, sizeof(ans_ascii));
+    if (ans_ascii[0] == '\0' && ai_msg->plot.active) {
+        snprintf(ans_ascii, sizeof(ans_ascii), "Plotted y = %s.", ai_msg->plot.expr);
+    }
+    if (ans_ascii[0] == '\0') return;
+
+    char u_clean[160];
+    ui_normalize_to_ascii(user_ascii, u_clean, sizeof(u_clean));
+    snprintf(g_turn_anchor.user_text, sizeof(g_turn_anchor.user_text), "%.159s", u_clean);
+    snprintf(g_turn_anchor.assistant_text, sizeof(g_turn_anchor.assistant_text), "%.159s", ans_ascii);
+
+    char anchor_str[360];
+    if (tok->is_chat_v12) {
+        snprintf(anchor_str, sizeof(anchor_str), "<|user|>%.110s<|assistant|>%.140s",
+                 g_turn_anchor.user_text, g_turn_anchor.assistant_text);
+    } else {
+        snprintf(anchor_str, sizeof(anchor_str), "Q: %.110s\nA: %.140s\n",
+                 g_turn_anchor.user_text, g_turn_anchor.assistant_text);
+    }
+
+    int n = encode_text(tok, anchor_str, 0, tok->is_chat_v12 ? 0 : 1,
+                        g_turn_anchor.tokens, ANCHOR_MAX_TOKENS);
+    if (tok->is_chat_v12 && n < ANCHOR_MAX_TOKENS) {
+        g_turn_anchor.tokens[n++] = EOS_ID;
+    }
+    g_turn_anchor.n_tokens = n;
+    g_turn_anchor.valid = (n > 0) ? 1 : 0;
+}
+
+static int export_chat_notes(const UIState *ui, const char *path) {
+    if (!ui || !path || path[0] == '\0') return 0;
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+
+    fprintf(f, "=== nAI v2.2 STEM Session Notes ===\n");
+    fprintf(f, "Pack: %s | CAS: %s\n\n",
+            ui->lang_badge[0] ? ui->lang_badge : "nAI", cas_backend_name());
+
+    for (int i = 0; i < ui->msg_count; i++) {
+        const UIMsg *m = &ui->msgs[i];
+        char plain[UI_MSG_MAX_TEXT * 2];
+        format_msg_plain_ascii(m, plain, sizeof(plain));
+        fprintf(f, "[%s] %s\n", m->is_ai ? "nAI" : "User", plain);
+
+        for (int k = 0; k < m->n_calcs; k++) {
+            char pe[UI_CALC_EXPR_CAP * 2], pr[UI_CALC_RES_CAP * 2];
+            ui_normalize_to_ascii(m->calcs[k].expr, pe, sizeof(pe));
+            ui_normalize_to_ascii(m->calcs[k].result, pr, sizeof(pr));
+            fprintf(f, "  [%s] %s = %s\n", m->calcs[k].is_cas ? "CAS" : "CALC", pe, pr);
+        }
+        if (m->plot.active) {
+            char px[96];
+            ui_normalize_to_ascii(m->plot.expr, px, sizeof(px));
+            fprintf(f, "  [PLOT] y = %s, domain [%.6g, %.6g]\n",
+                    px, m->plot.xmin, m->plot.xmax);
+        }
+        fprintf(f, "\n");
+    }
+
+    int err = ferror(f);
+    fclose(f);
+    return err ? 0 : 1;
+}
+
 /*
- * Execute one full prompt-to-answer inference turn with per-turn KV cache reset:
- *   1. Resets RunState.kv_pos = 0 and clears KV buffers for a full 256-token window.
- *   2. Uses 2-token batched prefill (forward_batch2) for prompt tokens.
- *   3. Runs exact-greedy decoding with STEM suffix speculative verification
- *      (forward_batch2), intercepting <calc>, <cas>, and <plot> blocks.
+ * Execute one full prompt-to-answer inference turn with sliding 2-turn KV retention:
+ *   1. Resets RunState.kv_pos = 0 and clears KV buffers cleanly.
+ *   2. Prepends up to 64 anchor tokens from the immediately preceding turn (when
+ *      available), leaving >= 192 tokens in the 256-token window for this turn.
+ *   3. Runs 2-token batched prefill and exact-greedy STEM speculative decoding.
  */
 static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                            UIState *ui, const char *display_user, const char *prompt) {
@@ -2745,8 +2866,24 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     g_last_spec_hits = 0;
 
     int prompt_tokens[MAX_SEQ_LEN];
-    int num_prompt = encode_text(tok, prompt, 1, tok->is_chat_v12 ? 0 : 1,
+    int num_prompt = 0;
+    if (g_turn_anchor.valid && g_turn_anchor.n_tokens > 0) {
+        prompt_tokens[num_prompt++] = BOS_ID;
+        int copy_a = g_turn_anchor.n_tokens;
+        if (copy_a > ANCHOR_MAX_TOKENS) copy_a = ANCHOR_MAX_TOKENS;
+        for (int i = 0; i < copy_a && num_prompt < MAX_SEQ_LEN - 1; i++) {
+            prompt_tokens[num_prompt++] = g_turn_anchor.tokens[i];
+        }
+        int cur_cap = (MAX_SEQ_LEN - 1) - num_prompt;
+        if (cur_cap > 0) {
+            num_prompt += encode_text(tok, prompt, 0, tok->is_chat_v12 ? 0 : 1,
+                                      prompt_tokens + num_prompt, cur_cap);
+        }
+    } else {
+        num_prompt = encode_text(tok, prompt, 1, tok->is_chat_v12 ? 0 : 1,
                                  prompt_tokens, MAX_SEQ_LEN - 1);
+    }
+    g_last_prompt_tokens = num_prompt;
     if (num_prompt <= 0) {
         return;
     }
@@ -2884,6 +3021,10 @@ done_gen:
     }
     ui_msg_set_calc_pending(ui, ai_idx, 0);
 
+    if (!aborted && display_user && display_user[0] != '\0' && ai_idx >= 0 && ai_idx < ui->msg_count) {
+        save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
+    }
+
     ui->last_gen_tokens = gen_count;
     ui->last_gen_ms = nspire_timer_elapsed_ms(&timer);
     update_live_tok_status(ui, &timer, gen_count, aborted);
@@ -2894,7 +3035,7 @@ done_gen:
 }
 
 /* Instant Direct C Calculator Mode (`= <expr>` or `/calc <expr>`): 0 ms, bypasses LLM. */
-static void run_direct_calc(UIState *ui, const char *display_user, const char *expr) {
+static void run_direct_calc(const Tokenizer *tok, UIState *ui, const char *display_user, const char *expr) {
     ui_add_msg(ui, 0, display_user);
 
     int err = 0;
@@ -2917,12 +3058,13 @@ static void run_direct_calc(UIState *ui, const char *display_user, const char *e
 
     int ai_idx = ui_add_msg(ui, 1, "= ");
     ui_msg_add_calc(ui, ai_idx, expr, val_str);
+    save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
     ui_set_status(ui, "CALC 0ms");
     ui_render(ui);
 }
 
 /* Instant Direct CAS Mode (`= cas <expr>` or `cas <expr>`): evaluates symbolically & shows cyan pill. */
-static void run_direct_cas(UIState *ui, const char *display_user, const char *expr) {
+static void run_direct_cas(const Tokenizer *tok, UIState *ui, const char *display_user, const char *expr) {
     ui_add_msg(ui, 0, display_user);
 
     char res_buf[UI_CALC_RES_CAP];
@@ -2938,18 +3080,20 @@ static void run_direct_cas(UIState *ui, const char *display_user, const char *ex
 
     int ai_idx = ui_add_msg(ui, 1, "");
     ui_msg_add_cas(ui, ai_idx, expr, res_buf);
+    save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
     ui_set_status(ui, "CAS OK");
     ui_render(ui);
 }
 
 /* Instant Direct Plot Mode (`= plot <expr[, xmin, xmax]>` or `plot <expr>`): inline 150x76 curve. */
-static void run_direct_plot(UIState *ui, const char *display_user, const char *spec) {
+static void run_direct_plot(const Tokenizer *tok, UIState *ui, const char *display_user, const char *spec) {
     ui_add_msg(ui, 0, display_user);
     int ai_idx = ui_add_msg(ui, 1, "");
     if (!ui_msg_set_plot(ui, ai_idx, spec)) {
         ui_msg_append_text(ui, ai_idx, "Plot error: invalid expression or domain.");
         ui_set_status(ui, "PLOT ERR");
     } else {
+        save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
         ui_set_status(ui, "PLOT OK");
     }
     ui_render(ui);
@@ -3058,7 +3202,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
     char l1[64], l2[64];
     snprintf(l1, sizeof(l1), "Loading [%s] model...", lang_code(lang));
     snprintf(l2, sizeof(l2), "Arch: %s %s", BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
-    ui_draw_splash(ui, "v2.1 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
+    ui_draw_splash(ui, "v2.2 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
 
     if (!load_model(mpath, m)) {
         ui_draw_splash(ui, "ERROR", "Failed to load model binary", mpath, "Press any key to exit");
@@ -3070,7 +3214,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
              (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
              m->is_q4 ? "Q4_0" : "Q8_0");
     snprintf(l2, sizeof(l2), "Mode: %s", load_mode_name(m->load_mode));
-    ui_draw_splash(ui, "v2.1 RGB565", l1, l2, "Loading BPE tokenizer...");
+    ui_draw_splash(ui, "v2.2 RGB565", l1, l2, "Loading BPE tokenizer...");
 
     if (!load_tokenizer(tpath, tok, m->cfg.vocab_size)) {
         ui_draw_splash(ui, "ERROR", "Failed to load tokenizer.bin.tns", tpath, "Press any key to exit");
@@ -3131,7 +3275,7 @@ static void add_welcome_msg(UIState *ui, const Model *m, const Tokenizer *tok, L
              lang_code(lang), m->is_q4 ? "Q4_0" : "Q8_0",
              (long)m->cfg.dim, (long)m->cfg.n_layers,
              load_mode_name(m->load_mode),
-             tok->is_chat_v12 ? (m->is_q4 ? "v2.1" : "v1.2") : "legacy");
+             tok->is_chat_v12 ? (m->is_q4 ? "v2.2" : "v1.2") : "legacy");
     ui_add_msg(ui, 1, msg);
 }
 
@@ -3152,6 +3296,7 @@ static void handle_switch_lang(LangPack *active_lang, LangPack target,
     if (load_language_pack(target, model, state, tok, ui)) {
         *active_lang = target;
         reset_kv_cache(state, &model->cfg);
+        reset_turn_anchor();
         ui_add_msg(ui, 1, (target == LANG_FR) ? "Mode Francais actif." : "English mode active.");
         char idle_st[32];
         format_idle_status(model, idle_st, sizeof(idle_st));
@@ -3180,7 +3325,7 @@ int main(void) {
     }
 
     if (!detect_startup_language(&active_lang)) {
-        ui_draw_splash(&g_ui, "v2.1 ERROR",
+        ui_draw_splash(&g_ui, "v2.2 ERROR",
                        "No model pack found under",
                        "/documents/nspire-llm/ (or en/, fr/)",
                        "Press any key to exit");
@@ -3195,6 +3340,7 @@ int main(void) {
         return 1;
     }
 
+    reset_turn_anchor();
     add_welcome_msg(&g_ui, &model, &tok, active_lang);
     char idle_st[32];
     format_idle_status(&model, idle_st, sizeof(idle_st));
@@ -3211,8 +3357,20 @@ int main(void) {
         if (act == UI_ACT_QUIT) {
             break;
         }
+        if (act == UI_ACT_EXPORT) {
+            if (export_chat_notes(&g_ui, EXPORT_NOTES_PATH)) {
+                ui_show_toast(&g_ui, "Saved to " EXPORT_NOTES_PATH);
+                ui_set_status(&g_ui, "EXPORTED");
+            } else {
+                ui_show_toast(&g_ui, "Export failed");
+                ui_set_status(&g_ui, "EXPORT ERR");
+            }
+            ui_render(&g_ui);
+            continue;
+        }
         if (act == UI_ACT_CLEAR) {
             reset_kv_cache(&state, &model.cfg);
+            reset_turn_anchor();
             ui_clear_msgs(&g_ui);
             add_welcome_msg(&g_ui, &model, &tok, active_lang);
             ui_render(&g_ui);
@@ -3252,8 +3410,18 @@ int main(void) {
 
         if (strcmp(ascii_cmd, "/quit") == 0 || strcmp(ascii_cmd, "/exit") == 0) {
             break;
+        } else if (strcmp(ascii_cmd, "/export") == 0) {
+            if (export_chat_notes(&g_ui, EXPORT_NOTES_PATH)) {
+                ui_show_toast(&g_ui, "Saved to " EXPORT_NOTES_PATH);
+                ui_set_status(&g_ui, "EXPORTED");
+            } else {
+                ui_show_toast(&g_ui, "Export failed");
+                ui_set_status(&g_ui, "EXPORT ERR");
+            }
+            ui_render(&g_ui);
         } else if (strcmp(ascii_cmd, "/clear") == 0) {
             reset_kv_cache(&state, &model.cfg);
+            reset_turn_anchor();
             ui_clear_msgs(&g_ui);
             add_welcome_msg(&g_ui, &model, &tok, active_lang);
             ui_render(&g_ui);
@@ -3282,7 +3450,7 @@ int main(void) {
                     ui_add_msg(&g_ui, 1, "Usage: = cas <expr>");
                     ui_render(&g_ui);
                 } else {
-                    run_direct_cas(&g_ui, cmd, cas_e);
+                    run_direct_cas(&tok, &g_ui, cmd, cas_e);
                 }
             } else if (starts_with_kw_ci(expr, "plot")) {
                 char *plot_e = trim_whitespace(expr + 4);
@@ -3290,10 +3458,10 @@ int main(void) {
                     ui_add_msg(&g_ui, 1, "Usage: = plot <expr[, xmin, xmax]>");
                     ui_render(&g_ui);
                 } else {
-                    run_direct_plot(&g_ui, cmd, plot_e);
+                    run_direct_plot(&tok, &g_ui, cmd, plot_e);
                 }
             } else {
-                run_direct_calc(&g_ui, cmd, expr);
+                run_direct_calc(&tok, &g_ui, cmd, expr);
             }
         } else if (starts_with_kw_ci(ascii_cmd, "cas") || starts_with_kw_ci(ascii_cmd, "/cas")) {
             size_t off = (ascii_cmd[0] == '/') ? 4u : 3u;
@@ -3302,7 +3470,7 @@ int main(void) {
                 ui_add_msg(&g_ui, 1, "Usage: cas <expr>");
                 ui_render(&g_ui);
             } else {
-                run_direct_cas(&g_ui, cmd, cas_e);
+                run_direct_cas(&tok, &g_ui, cmd, cas_e);
             }
         } else if (starts_with_kw_ci(ascii_cmd, "plot") || starts_with_kw_ci(ascii_cmd, "/plot")) {
             size_t off = (ascii_cmd[0] == '/') ? 5u : 4u;
@@ -3311,7 +3479,7 @@ int main(void) {
                 ui_add_msg(&g_ui, 1, "Usage: plot <expr[, xmin, xmax]>");
                 ui_render(&g_ui);
             } else {
-                run_direct_plot(&g_ui, cmd, plot_e);
+                run_direct_plot(&tok, &g_ui, cmd, plot_e);
             }
         } else if (strncmp(ascii_cmd, "/calc", 5) == 0 &&
                    (ascii_cmd[5] == '\0' || isspace((unsigned char)ascii_cmd[5]))) {
@@ -3320,7 +3488,7 @@ int main(void) {
                 ui_add_msg(&g_ui, 1, "Usage: /calc <expression>");
                 ui_render(&g_ui);
             } else {
-                run_direct_calc(&g_ui, cmd, expr);
+                run_direct_calc(&tok, &g_ui, cmd, expr);
             }
         } else {
             format_stem_prompt(active_lang, &tok, ascii_cmd, formatted_prompt, sizeof(formatted_prompt));

@@ -1,5 +1,5 @@
 /*
- * nAI v2.1 — Hybrid TI-Nspire CAS Bridge & Extended Real/Complex Evaluator
+ * nAI v2.2 — Hybrid TI-Nspire CAS Bridge & Extended Real/Complex Evaluator
  *
  * Zero dynamic heap allocations inside the symbolic AST/CAS routines so
  * interactive evaluation and LLM <cas>...</cas> tool calls never fragment RAM.
@@ -619,7 +619,8 @@ typedef enum {
     SYM_EXP = 11,
     SYM_LN  = 12,
     SYM_SQRT= 13,
-    SYM_ABS = 14
+    SYM_ABS = 14,
+    SYM_ATAN= 15
 } SymKind;
 
 typedef struct {
@@ -630,13 +631,15 @@ typedef struct {
     int     right;
 } SymNode;
 
-#define SYM_POOL_MAX 256
+#define SYM_POOL_MAX 384
 
 typedef struct {
     SymNode nodes[SYM_POOL_MAX];
     int     count;
     int     err;
 } SymPool;
+
+static SymPool g_sym_pool;
 
 static int sym_alloc(SymPool *sp, SymKind kind, int left, int right, double num, const char *var) {
     if (sp->err || sp->count >= SYM_POOL_MAX) {
@@ -695,6 +698,7 @@ static int sym_sub(SymPool *sp, int a, int b) {
     if (a < 0 || b < 0) return -1;
     if (sym_is_zero(sp, b)) return a;
     if (sym_is_zero(sp, a)) return sym_neg(sp, b);
+    if (sp->nodes[b].kind == SYM_NEG) return sym_add(sp, a, sp->nodes[b].left);
     if (sp->nodes[a].kind == SYM_NUM && sp->nodes[b].kind == SYM_NUM) {
         return sym_num(sp, sp->nodes[a].num - sp->nodes[b].num);
     }
@@ -818,6 +822,7 @@ static int sym_parse_primary(SymParser *pr) {
             if (ident_eq_ci(name, cpy, "ln"))   return sym_alloc(pr->sp, SYM_LN,  arg, -1, 0.0, NULL);
             if (ident_eq_ci(name, cpy, "sqrt")) return sym_alloc(pr->sp, SYM_SQRT,arg, -1, 0.0, NULL);
             if (ident_eq_ci(name, cpy, "abs"))  return sym_alloc(pr->sp, SYM_ABS, arg, -1, 0.0, NULL);
+            if (ident_eq_ci(name, cpy, "atan")) return sym_alloc(pr->sp, SYM_ATAN,arg, -1, 0.0, NULL);
             pr->sp->err = 1;
             return -1;
         }
@@ -950,6 +955,11 @@ static int sym_diff(SymPool *sp, int id, const char *var) {
         int du = sym_diff(sp, n.left, var);
         return sym_div(sp, du, sym_mul(sp, sym_num(sp, 2.0), id));
     }
+    case SYM_ATAN: {
+        int du = sym_diff(sp, n.left, var);
+        int den = sym_add(sp, sym_num(sp, 1.0), sym_pow(sp, n.left, sym_num(sp, 2.0)));
+        return sym_div(sp, du, den);
+    }
     default:
         sp->err = 1;
         return -1;
@@ -1007,10 +1017,13 @@ static void sym_format(const SymPool *sp, int id, int parent_prec, char *buf, si
     case SYM_VAR:
         sym_append(buf, cap, pos, n->var);
         break;
-    case SYM_NEG:
+    case SYM_NEG: {
         sym_append(buf, cap, pos, "-");
-        sym_format(sp, n->left, 3, buf, cap, pos);
+        SymKind lk = sp->nodes[n->left].kind;
+        int sub_prec = (lk == SYM_MUL || lk == SYM_DIV || lk == SYM_POW) ? 2 : 3;
+        sym_format(sp, n->left, sub_prec, buf, cap, pos);
         break;
+    }
     case SYM_ADD:
         sym_format(sp, n->left, 1, buf, cap, pos);
         if (sp->nodes[n->right].kind == SYM_NEG) {
@@ -1020,6 +1033,19 @@ static void sym_format(const SymPool *sp, int id, int parent_prec, char *buf, si
             nspire_format_num(-sp->nodes[n->right].num, num_s, sizeof(num_s));
             sym_append(buf, cap, pos, " - ");
             sym_append(buf, cap, pos, num_s);
+        } else if (sp->nodes[n->right].kind == SYM_MUL &&
+                   sp->nodes[sp->nodes[n->right].left].kind == SYM_NUM &&
+                   sp->nodes[sp->nodes[n->right].left].num < 0.0) {
+            sym_append(buf, cap, pos, " - ");
+            double abs_l = -sp->nodes[sp->nodes[n->right].left].num;
+            if (fabs(abs_l - 1.0) < 1e-11) {
+                sym_format(sp, sp->nodes[n->right].right, 2, buf, cap, pos);
+            } else {
+                nspire_format_num(abs_l, num_s, sizeof(num_s));
+                sym_append(buf, cap, pos, num_s);
+                sym_append(buf, cap, pos, "*");
+                sym_format(sp, sp->nodes[n->right].right, 2, buf, cap, pos);
+            }
         } else {
             sym_append(buf, cap, pos, " + ");
             sym_format(sp, n->right, 1, buf, cap, pos);
@@ -1033,7 +1059,9 @@ static void sym_format(const SymPool *sp, int id, int parent_prec, char *buf, si
     case SYM_MUL:
         if (sp->nodes[n->left].kind == SYM_NUM && fabs(sp->nodes[n->left].num + 1.0) < 1e-11) {
             sym_append(buf, cap, pos, "-");
-            sym_format(sp, n->right, 3, buf, cap, pos);
+            SymKind rk = sp->nodes[n->right].kind;
+            int sub_prec = (rk == SYM_MUL || rk == SYM_DIV || rk == SYM_POW) ? 2 : 3;
+            sym_format(sp, n->right, sub_prec, buf, cap, pos);
         } else {
             sym_format(sp, n->left, 2, buf, cap, pos);
             sym_append(buf, cap, pos, "*");
@@ -1051,7 +1079,7 @@ static void sym_format(const SymPool *sp, int id, int parent_prec, char *buf, si
         sym_format(sp, n->right, 4, buf, cap, pos);
         break;
     case SYM_SIN: case SYM_COS: case SYM_TAN:
-    case SYM_EXP: case SYM_LN: case SYM_SQRT: case SYM_ABS: {
+    case SYM_EXP: case SYM_LN: case SYM_SQRT: case SYM_ABS: case SYM_ATAN: {
         const char *fn = "f";
         if (n->kind == SYM_SIN) fn = "sin";
         else if (n->kind == SYM_COS) fn = "cos";
@@ -1060,6 +1088,7 @@ static void sym_format(const SymPool *sp, int id, int parent_prec, char *buf, si
         else if (n->kind == SYM_LN) fn = "ln";
         else if (n->kind == SYM_SQRT) fn = "sqrt";
         else if (n->kind == SYM_ABS) fn = "abs";
+        else if (n->kind == SYM_ATAN) fn = "atan";
         sym_append(buf, cap, pos, fn);
         sym_append(buf, cap, pos, "(");
         sym_format(sp, n->left, 0, buf, cap, pos);
@@ -1116,6 +1145,301 @@ static int sym_match_linear(const SymPool *sp, int id, const char *var, double *
     return 0;
 }
 
+/* Recursively evaluate a symbolic AST at `var = x_val`. */
+static double sym_eval_ast(const SymPool *sp, int id, const char *var, double x_val, int *err) {
+    if (id < 0 || *err) { *err = 1; return 0.0; }
+    const SymNode *n = &sp->nodes[id];
+    double l = 0.0, r = 0.0;
+    switch (n->kind) {
+    case SYM_NUM: return n->num;
+    case SYM_VAR:
+        if (strcmp(n->var, var) == 0) return x_val;
+        if (ident_eq_ci(n->var, strlen(n->var), "pi")) return M_PI;
+        if (ident_eq_ci(n->var, strlen(n->var), "e"))  return M_E;
+        *err = 1;
+        return 0.0;
+    case SYM_NEG: return -sym_eval_ast(sp, n->left, var, x_val, err);
+    case SYM_ADD:
+        l = sym_eval_ast(sp, n->left, var, x_val, err);
+        r = sym_eval_ast(sp, n->right, var, x_val, err);
+        return l + r;
+    case SYM_SUB:
+        l = sym_eval_ast(sp, n->left, var, x_val, err);
+        r = sym_eval_ast(sp, n->right, var, x_val, err);
+        return l - r;
+    case SYM_MUL:
+        l = sym_eval_ast(sp, n->left, var, x_val, err);
+        r = sym_eval_ast(sp, n->right, var, x_val, err);
+        return l * r;
+    case SYM_DIV:
+        l = sym_eval_ast(sp, n->left, var, x_val, err);
+        r = sym_eval_ast(sp, n->right, var, x_val, err);
+        if (fabs(r) < 1e-14) { *err = 2; return 0.0; }
+        return l / r;
+    case SYM_POW:
+        l = sym_eval_ast(sp, n->left, var, x_val, err);
+        r = sym_eval_ast(sp, n->right, var, x_val, err);
+        l = pow(l, r);
+        if (!isfinite(l)) *err = 3;
+        return l;
+    case SYM_SIN:  return sin(sym_eval_ast(sp, n->left, var, x_val, err));
+    case SYM_COS:  return cos(sym_eval_ast(sp, n->left, var, x_val, err));
+    case SYM_TAN:  l = tan(sym_eval_ast(sp, n->left, var, x_val, err)); if (!isfinite(l)) *err = 3; return l;
+    case SYM_EXP:  l = exp(sym_eval_ast(sp, n->left, var, x_val, err)); if (!isfinite(l)) *err = 3; return l;
+    case SYM_LN:
+        l = sym_eval_ast(sp, n->left, var, x_val, err);
+        if (l <= 0.0) { *err = 3; return 0.0; }
+        return log(l);
+    case SYM_SQRT:
+        l = sym_eval_ast(sp, n->left, var, x_val, err);
+        if (l < 0.0) { *err = 3; return 0.0; }
+        return sqrt(l);
+    case SYM_ABS:  return fabs(sym_eval_ast(sp, n->left, var, x_val, err));
+    case SYM_ATAN: return atan(sym_eval_ast(sp, n->left, var, x_val, err));
+    default: *err = 1; return 0.0;
+    }
+}
+
+/* Match quadratic expression `a*var^2 + b*var + c`. */
+static int sym_match_quad_terms(const SymPool *sp, int id, const char *var,
+                                double *a, double *b, double *c) {
+    if (id < 0) return 0;
+    const SymNode *n = &sp->nodes[id];
+    if (!sym_has_var(sp, id, var)) {
+        if (n->kind == SYM_NUM) { *a = 0.0; *b = 0.0; *c = n->num; return 1; }
+        return 0;
+    }
+    if (n->kind == SYM_VAR && strcmp(n->var, var) == 0) {
+        *a = 0.0; *b = 1.0; *c = 0.0; return 1;
+    }
+    if (n->kind == SYM_NEG) {
+        double a0, b0, c0;
+        if (!sym_match_quad_terms(sp, n->left, var, &a0, &b0, &c0)) return 0;
+        *a = -a0; *b = -b0; *c = -c0; return 1;
+    }
+    if (n->kind == SYM_ADD || n->kind == SYM_SUB) {
+        double a0, b0, c0, a1, b1, c1;
+        if (!sym_match_quad_terms(sp, n->left, var, &a0, &b0, &c0) ||
+            !sym_match_quad_terms(sp, n->right, var, &a1, &b1, &c1)) return 0;
+        double s = (n->kind == SYM_ADD) ? 1.0 : -1.0;
+        *a = a0 + s * a1;
+        *b = b0 + s * b1;
+        *c = c0 + s * c1;
+        return 1;
+    }
+    if (n->kind == SYM_POW && sp->nodes[n->left].kind == SYM_VAR &&
+        strcmp(sp->nodes[n->left].var, var) == 0 &&
+        sp->nodes[n->right].kind == SYM_NUM && fabs(sp->nodes[n->right].num - 2.0) < 1e-11) {
+        *a = 1.0; *b = 0.0; *c = 0.0; return 1;
+    }
+    if (n->kind == SYM_MUL) {
+        if (sp->nodes[n->left].kind == SYM_NUM) {
+            double a0, b0, c0;
+            if (!sym_match_quad_terms(sp, n->right, var, &a0, &b0, &c0)) return 0;
+            double k = sp->nodes[n->left].num;
+            *a = k * a0; *b = k * b0; *c = k * c0; return 1;
+        }
+        if (sp->nodes[n->right].kind == SYM_NUM) {
+            double a0, b0, c0;
+            if (!sym_match_quad_terms(sp, n->left, var, &a0, &b0, &c0)) return 0;
+            double k = sp->nodes[n->right].num;
+            *a = k * a0; *b = k * b0; *c = k * c0; return 1;
+        }
+    }
+    return 0;
+}
+
+static int sym_var_pow(SymPool *sp, const char *var, int n) {
+    if (n == 0) return sym_num(sp, 1.0);
+    if (n == 1) return sym_var(sp, var);
+    return sym_pow(sp, sym_var(sp, var), sym_num(sp, (double)n));
+}
+
+/* Simplify `(scalar_expr) * (num_expr / den_val)` cleanly without spurious floats. */
+static int sym_apply_scalar_over_den(SymPool *sp, int scalar_id, int has_num_scalar,
+                                     double scalar_val, int num_id, double den_val) {
+    if (den_val < 0.0) {
+        num_id = sym_neg(sp, num_id);
+        den_val = -den_val;
+    }
+    if (has_num_scalar) {
+        double q = scalar_val / den_val;
+        double q_round = round(q);
+        if (fabs(q - q_round) < 1e-10) {
+            return sym_mul(sp, sym_num(sp, q_round), num_id);
+        }
+        /* Cancel integer GCD if both scalar_val and den_val are integers. */
+        double rs = round(fabs(scalar_val)), rd = round(den_val);
+        if (fabs(fabs(scalar_val) - rs) < 1e-10 && fabs(den_val - rd) < 1e-10 &&
+            rs < 1e6 && rd < 1e6 && rd > 0.0) {
+            long ia = (long)rs, ib = (long)rd;
+            while (ib != 0) { long t = ia % ib; ia = ib; ib = t; }
+            if (ia > 1) {
+                double ns = (scalar_val < 0.0 ? -1.0 : 1.0) * (double)((long)rs / ia);
+                double nd = (double)((long)rd / ia);
+                return sym_div(sp, sym_mul(sp, sym_num(sp, ns), num_id), sym_num(sp, nd));
+            }
+        }
+        return sym_div(sp, sym_mul(sp, sym_num(sp, scalar_val), num_id), sym_num(sp, den_val));
+    }
+    return sym_div(sp, sym_mul(sp, scalar_id, num_id), sym_num(sp, den_val));
+}
+
+/* Recursive LIATE integration by parts for x^n * sin(a*x+b) and x^n * cos(a*x+b). */
+static int sym_ibp_trig(SymPool *sp, const char *var, int n, int is_sin, int inner_id, double a) {
+    int fn_trig = sym_alloc(sp, is_sin ? SYM_COS : SYM_SIN, inner_id, -1, 0.0, NULL);
+    int xp = sym_var_pow(sp, var, n);
+    int term1_num = sym_mul(sp, xp, fn_trig);
+    int term1 = sym_div(sp, is_sin ? sym_neg(sp, term1_num) : term1_num, sym_num(sp, a));
+    if (n == 0) {
+        return term1;
+    }
+    int sub = sym_ibp_trig(sp, var, n - 1, !is_sin, inner_id, a);
+    int term2 = sym_div(sp, sym_mul(sp, sym_num(sp, (double)n), sub), sym_num(sp, a));
+    return is_sin ? sym_add(sp, term1, term2) : sym_sub(sp, term1, term2);
+}
+
+/* Tabular LIATE integration by parts for x^n * exp(a*x+b). */
+static int sym_ibp_exp(SymPool *sp, const char *var, int n, int exp_id,
+                       double a, double b, int has_num_scalar, double scalar_val, int scalar_id) {
+    if (n == 1 && fabs(b) < 1e-11) {
+        int ax_m1 = sym_sub(sp, sym_mul(sp, sym_num(sp, a), sym_var(sp, var)), sym_num(sp, 1.0));
+        int num = sym_mul(sp, ax_m1, exp_id);
+        return sym_apply_scalar_over_den(sp, scalar_id, has_num_scalar, scalar_val, num, a * a);
+    }
+    double a_pown1 = pow(a, (double)(n + 1));
+    int poly_sum = -1;
+    double fact_n = 1.0;
+    for (int j = 2; j <= n; j++) fact_n *= (double)j;
+
+    for (int k = 0; k <= n; k++) {
+        double fact_nk = 1.0;
+        for (int j = 2; j <= (n - k); j++) fact_nk *= (double)j;
+        double coef = ((k & 1) ? -1.0 : 1.0) * (fact_n / fact_nk) * pow(a, (double)(n - k));
+        int term = sym_mul(sp, sym_num(sp, coef), sym_var_pow(sp, var, n - k));
+        poly_sum = (poly_sum < 0) ? term : sym_add(sp, poly_sum, term);
+    }
+    int num = sym_mul(sp, poly_sum, exp_id);
+    return sym_apply_scalar_over_den(sp, scalar_id, has_num_scalar, scalar_val, num, a_pown1);
+}
+
+static void sym_flatten_mul(const SymPool *sp, int id, int *factors, int *n_factors, int max_f) {
+    if (id < 0 || *n_factors >= max_f) return;
+    if (sp->nodes[id].kind == SYM_MUL) {
+        sym_flatten_mul(sp, sp->nodes[id].left, factors, n_factors, max_f);
+        sym_flatten_mul(sp, sp->nodes[id].right, factors, n_factors, max_f);
+    } else {
+        factors[(*n_factors)++] = id;
+    }
+}
+
+static int sym_integrate(SymPool *sp, int id, const char *var);
+
+static int sym_integrate_mul(SymPool *sp, int id, const char *var) {
+    int factors[16];
+    int nf = 0;
+    sym_flatten_mul(sp, id, factors, &nf, 16);
+
+    /* Distribute simple `(A + B) * g` or `(A - B) * g` when one factor is a sum/diff. */
+    if (nf == 2) {
+        for (int sidx = 0; sidx < 2; sidx++) {
+            int f_sum = factors[sidx];
+            int f_oth = factors[1 - sidx];
+            SymKind sk = sp->nodes[f_sum].kind;
+            if ((sk == SYM_ADD || sk == SYM_SUB) && sym_has_var(sp, f_sum, var) && sym_has_var(sp, f_oth, var)) {
+                int i1 = sym_integrate(sp, sym_mul(sp, sp->nodes[f_sum].left, f_oth), var);
+                if (sp->err || i1 < 0) return -1;
+                int i2 = sym_integrate(sp, sym_mul(sp, sp->nodes[f_sum].right, f_oth), var);
+                if (sp->err || i2 < 0) return -1;
+                return (sk == SYM_ADD) ? sym_add(sp, i1, i2) : sym_sub(sp, i1, i2);
+            }
+        }
+    }
+
+    int scalar_id = -1;
+    int has_num_scalar = 1;
+    double scalar_val = 1.0;
+    int poly_pow = 0;
+    int trans_id = -1;
+
+    for (int i = 0; i < nf; i++) {
+        int fid = factors[i];
+        if (!sym_has_var(sp, fid, var)) {
+            if (sp->nodes[fid].kind == SYM_NUM && has_num_scalar) {
+                scalar_val *= sp->nodes[fid].num;
+            } else {
+                if (has_num_scalar && fabs(scalar_val - 1.0) >= 1e-11) {
+                    scalar_id = (scalar_id < 0) ? sym_num(sp, scalar_val) : sym_mul(sp, sym_num(sp, scalar_val), scalar_id);
+                    scalar_val = 1.0;
+                }
+                has_num_scalar = 0;
+                scalar_id = (scalar_id < 0) ? fid : sym_mul(sp, scalar_id, fid);
+            }
+            continue;
+        }
+        const SymNode *fn = &sp->nodes[fid];
+        if (fn->kind == SYM_VAR && strcmp(fn->var, var) == 0) {
+            poly_pow += 1;
+        } else if (fn->kind == SYM_POW && sp->nodes[fn->left].kind == SYM_VAR &&
+                   strcmp(sp->nodes[fn->left].var, var) == 0 &&
+                   sp->nodes[fn->right].kind == SYM_NUM &&
+                   fn->right >= 0 && sp->nodes[fn->right].num >= 1.0 &&
+                   fabs(sp->nodes[fn->right].num - round(sp->nodes[fn->right].num)) < 1e-10) {
+            poly_pow += (int)round(sp->nodes[fn->right].num);
+        } else if (trans_id < 0) {
+            trans_id = fid;
+        } else {
+            sp->err = 1;
+            return -1;
+        }
+    }
+
+    if (poly_pow > 5) { sp->err = 1; return -1; }
+
+    if (trans_id < 0) {
+        int xp1 = sym_div(sp, sym_var_pow(sp, var, poly_pow + 1), sym_num(sp, (double)(poly_pow + 1)));
+        if (has_num_scalar) return sym_mul(sp, sym_num(sp, scalar_val), xp1);
+        return sym_mul(sp, scalar_id, xp1);
+    }
+
+    if (poly_pow == 0) {
+        int sub = sym_integrate(sp, trans_id, var);
+        if (sp->err || sub < 0) return -1;
+        if (has_num_scalar) return sym_mul(sp, sym_num(sp, scalar_val), sub);
+        return sym_mul(sp, scalar_id, sub);
+    }
+
+    const SymNode *tn = &sp->nodes[trans_id];
+    double a = 0.0, b = 0.0;
+
+    if (tn->kind == SYM_SIN || tn->kind == SYM_COS) {
+        if (sym_match_linear(sp, tn->left, var, &a, &b) && fabs(a) > 1e-11) {
+            int res = sym_ibp_trig(sp, var, poly_pow, (tn->kind == SYM_SIN), tn->left, a);
+            if (has_num_scalar) return sym_mul(sp, sym_num(sp, scalar_val), res);
+            return sym_mul(sp, scalar_id, res);
+        }
+    }
+    if (tn->kind == SYM_EXP && sym_match_linear(sp, tn->left, var, &a, &b) && fabs(a) > 1e-11) {
+        return sym_ibp_exp(sp, var, poly_pow, trans_id, a, b, has_num_scalar, scalar_val, scalar_id);
+    }
+    if (tn->kind == SYM_POW && sp->nodes[tn->left].kind == SYM_VAR &&
+        strcmp(sp->nodes[tn->left].var, "e") == 0 &&
+        sym_match_linear(sp, tn->right, var, &a, &b) && fabs(a) > 1e-11) {
+        return sym_ibp_exp(sp, var, poly_pow, trans_id, a, b, has_num_scalar, scalar_val, scalar_id);
+    }
+    if (tn->kind == SYM_LN && sp->nodes[tn->left].kind == SYM_VAR &&
+        strcmp(sp->nodes[tn->left].var, var) == 0) {
+        double m = (double)(poly_pow + 1);
+        int ln_x = sym_alloc(sp, SYM_LN, sym_var(sp, var), -1, 0.0, NULL);
+        int inner = sym_sub(sp, sym_mul(sp, sym_num(sp, m), ln_x), sym_num(sp, 1.0));
+        int num = sym_mul(sp, sym_var_pow(sp, var, poly_pow + 1), inner);
+        return sym_apply_scalar_over_den(sp, scalar_id, has_num_scalar, scalar_val, num, m * m);
+    }
+
+    sp->err = 1;
+    return -1;
+}
+
 static int sym_integrate(SymPool *sp, int id, const char *var) {
     if (id < 0 || sp->err) return -1;
     if (!sym_has_var(sp, id, var)) {
@@ -1132,50 +1456,93 @@ static int sym_integrate(SymPool *sp, int id, const char *var) {
     case SYM_SUB:
         return sym_sub(sp, sym_integrate(sp, n.left, var), sym_integrate(sp, n.right, var));
     case SYM_MUL:
-        if (!sym_has_var(sp, n.left, var)) {
-            return sym_mul(sp, n.left, sym_integrate(sp, n.right, var));
-        }
-        if (!sym_has_var(sp, n.right, var)) {
-            return sym_mul(sp, n.right, sym_integrate(sp, n.left, var));
-        }
-        sp->err = 1;
-        return -1;
+        return sym_integrate_mul(sp, id, var);
     case SYM_DIV:
         if (!sym_has_var(sp, n.right, var)) {
             return sym_div(sp, sym_integrate(sp, n.left, var), n.right);
         }
-        if (sp->nodes[n.left].kind == SYM_NUM &&
-            sp->nodes[n.right].kind == SYM_VAR &&
-            strcmp(sp->nodes[n.right].var, var) == 0) {
-            int ln_abs = sym_alloc(sp, SYM_LN,
-                                   sym_alloc(sp, SYM_ABS, sym_var(sp, var), -1, 0.0, NULL),
-                                   -1, 0.0, NULL);
-            return sym_mul(sp, n.left, ln_abs);
+        if (!sym_has_var(sp, n.left, var)) {
+            double a = 0.0, b = 0.0;
+            if (sym_match_linear(sp, n.right, var, &a, &b) && fabs(a) > 1e-11) {
+                int ln_abs = sym_alloc(sp, SYM_LN,
+                                       sym_alloc(sp, SYM_ABS, n.right, -1, 0.0, NULL),
+                                       -1, 0.0, NULL);
+                return sym_div(sp, sym_mul(sp, n.left, ln_abs), sym_num(sp, a));
+            }
+            double qa = 0.0, qb = 0.0, qc = 0.0;
+            if (sym_match_quad_terms(sp, n.right, var, &qa, &qb, &qc) &&
+                fabs(qb) < 1e-10 && qa > 1e-10 && qc > 1e-10) {
+                if (fabs(qa - 1.0) < 1e-10) {
+                    double r = sqrt(qc);
+                    int arg = (fabs(r - 1.0) < 1e-10) ? sym_var(sp, var) : sym_div(sp, sym_var(sp, var), sym_num(sp, r));
+                    int at = sym_alloc(sp, SYM_ATAN, arg, -1, 0.0, NULL);
+                    return sym_div(sp, sym_mul(sp, n.left, at), sym_num(sp, r));
+                }
+                double k1 = sqrt(qa / qc);
+                double k2 = sqrt(qa * qc);
+                int at = sym_alloc(sp, SYM_ATAN, sym_mul(sp, sym_num(sp, k1), sym_var(sp, var)), -1, 0.0, NULL);
+                return sym_div(sp, sym_mul(sp, n.left, at), sym_num(sp, k2));
+            }
+            if (sp->nodes[n.right].kind == SYM_POW &&
+                sp->nodes[sp->nodes[n.right].left].kind == SYM_VAR &&
+                strcmp(sp->nodes[sp->nodes[n.right].left].var, var) == 0 &&
+                sp->nodes[n.right].right >= 0 &&
+                sp->nodes[sp->nodes[n.right].right].kind == SYM_NUM) {
+                double p = sp->nodes[sp->nodes[n.right].right].num;
+                if (fabs(p - 1.0) < 1e-10) {
+                    int ln_abs = sym_alloc(sp, SYM_LN,
+                                           sym_alloc(sp, SYM_ABS, sym_var(sp, var), -1, 0.0, NULL),
+                                           -1, 0.0, NULL);
+                    return sym_mul(sp, n.left, ln_abs);
+                }
+                double np = 1.0 - p;
+                return sym_div(sp, sym_mul(sp, n.left, sym_pow(sp, sym_var(sp, var), sym_num(sp, np))), sym_num(sp, np));
+            }
         }
         sp->err = 1;
         return -1;
-    case SYM_POW:
-        if (sp->nodes[n.left].kind == SYM_VAR &&
-            strcmp(sp->nodes[n.left].var, var) == 0 &&
-            sp->nodes[n.right].kind == SYM_NUM) {
-            double p = sp->nodes[n.right].num;
-            if (fabs(p + 1.0) < 1e-11) {
-                return sym_alloc(sp, SYM_LN,
-                                 sym_alloc(sp, SYM_ABS, sym_var(sp, var), -1, 0.0, NULL),
-                                 -1, 0.0, NULL);
+    case SYM_POW: {
+        double a = 0.0, b = 0.0;
+        if (!sym_has_var(sp, n.right, var) && sym_match_linear(sp, n.left, var, &a, &b) && fabs(a) > 1e-11) {
+            int ep_err = 0;
+            double p = sym_eval_ast(sp, n.right, var, 0.0, &ep_err);
+            if (!ep_err) {
+                if (fabs(p + 1.0) < 1e-11) {
+                    int ln_abs = sym_alloc(sp, SYM_LN,
+                                           sym_alloc(sp, SYM_ABS, n.left, -1, 0.0, NULL),
+                                           -1, 0.0, NULL);
+                    return sym_div(sp, ln_abs, sym_num(sp, a));
+                }
+                return sym_div(sp, sym_pow(sp, n.left, sym_num(sp, p + 1.0)), sym_num(sp, a * (p + 1.0)));
             }
-            return sym_div(sp,
-                           sym_pow(sp, sym_var(sp, var), sym_num(sp, p + 1.0)),
-                           sym_num(sp, p + 1.0));
         }
         if (sp->nodes[n.left].kind == SYM_VAR && strcmp(sp->nodes[n.left].var, "e") == 0) {
-            double a = 0.0, b = 0.0;
             if (sym_match_linear(sp, n.right, var, &a, &b) && fabs(a) > 1e-11) {
                 return sym_div(sp, id, sym_num(sp, a));
             }
         }
         sp->err = 1;
         return -1;
+    }
+    case SYM_SQRT: {
+        double a = 0.0, b = 0.0;
+        if (sym_match_linear(sp, n.left, var, &a, &b) && fabs(a) > 1e-11) {
+            int exp32 = sym_div(sp, sym_num(sp, 3.0), sym_num(sp, 2.0));
+            int num = sym_mul(sp, sym_num(sp, 2.0), sym_pow(sp, n.left, exp32));
+            return sym_div(sp, num, sym_num(sp, 3.0 * a));
+        }
+        sp->err = 1;
+        return -1;
+    }
+    case SYM_LN: {
+        double a = 0.0, b = 0.0;
+        if (sym_match_linear(sp, n.left, var, &a, &b) && fabs(a) > 1e-11) {
+            int num = sym_sub(sp, sym_mul(sp, n.left, id), n.left);
+            return sym_div(sp, num, sym_num(sp, a));
+        }
+        sp->err = 1;
+        return -1;
+    }
     case SYM_SIN: {
         double a = 0.0, b = 0.0;
         if (sym_match_linear(sp, n.left, var, &a, &b) && fabs(a) > 1e-11) {
@@ -1349,7 +1716,7 @@ static void detect_primary_var(const SymPool *sp, int id, char *out_var, size_t 
         if (sp->nodes[i].kind == SYM_VAR &&
             !ident_eq_ci(sp->nodes[i].var, strlen(sp->nodes[i].var), "pi") &&
             !ident_eq_ci(sp->nodes[i].var, strlen(sp->nodes[i].var), "e")) {
-            snprintf(out_var, cap, "%s", sp->nodes[i].var);
+            snprintf(out_var, cap, "%.15s", sp->nodes[i].var);
             return;
         }
     }
@@ -1372,16 +1739,17 @@ static void append_linear_factor(char *buf, size_t cap, size_t *pos, const char 
 }
 
 static int eval_factor_cmd(const char *arg, char *out_buf, size_t out_cap) {
-    SymPool sp = { .count = 0, .err = 0 };
-    SymParser pr = { arg, &sp, 0 };
+    g_sym_pool.count = 0;
+    g_sym_pool.err = 0;
+    SymParser pr = { arg, &g_sym_pool, 0 };
     int root = sym_parse_expr(&pr);
     sym_skip_ws(&pr);
-    if (sp.err || *pr.p != '\0') return 0;
+    if (g_sym_pool.err || *pr.p != '\0') return 0;
 
     char var[16];
-    detect_primary_var(&sp, root, var, sizeof(var));
+    detect_primary_var(&g_sym_pool, root, var, sizeof(var));
     Poly poly;
-    if (!sym_to_poly(&sp, root, var, &poly)) {
+    if (!sym_to_poly(&g_sym_pool, root, var, &poly)) {
         return 0;
     }
 
@@ -1722,22 +2090,23 @@ static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap)
             }
             if ((ident_eq_ci(s, cmd_len, "diff") || ident_eq_ci(s, cmd_len, "d")) && argc >= 1) {
                 const char *var = (argc >= 2 && args[1][0] != '\0') ? args[1] : "x";
-                SymPool sp = { .count = 0, .err = 0 };
-                SymParser pr = { args[0], &sp, 0 };
+                g_sym_pool.count = 0;
+                g_sym_pool.err = 0;
+                SymParser pr = { args[0], &g_sym_pool, 0 };
                 int ast = sym_parse_expr(&pr);
                 sym_skip_ws(&pr);
-                if (sp.err || *pr.p != '\0') {
+                if (g_sym_pool.err || *pr.p != '\0') {
                     snprintf(out_buf, out_cap, "diff syntax err");
                     return 0;
                 }
-                int d_ast = sym_diff(&sp, ast, var);
-                if (sp.err || d_ast < 0) {
+                int d_ast = sym_diff(&g_sym_pool, ast, var);
+                if (g_sym_pool.err || d_ast < 0) {
                     snprintf(out_buf, out_cap, "diff unsupported");
                     return 0;
                 }
                 size_t pos = 0;
                 out_buf[0] = '\0';
-                sym_format(&sp, d_ast, 0, out_buf, out_cap, &pos);
+                sym_format(&g_sym_pool, d_ast, 0, out_buf, out_cap, &pos);
                 return 1;
             }
             if ((ident_eq_ci(s, cmd_len, "integrate") || ident_eq_ci(s, cmd_len, "int")) && argc >= 1) {
@@ -1750,6 +2119,24 @@ static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap)
                         snprintf(out_buf, out_cap, "limit syntax err");
                         return 0;
                     }
+                    /* Try exact symbolic antiderivative F(b) - F(a) first; fall back to Simpson. */
+                    g_sym_pool.count = 0;
+                    g_sym_pool.err = 0;
+                    SymParser pr = { args[0], &g_sym_pool, 0 };
+                    int ast = sym_parse_expr(&pr);
+                    sym_skip_ws(&pr);
+                    if (!g_sym_pool.err && *pr.p == '\0') {
+                        int i_ast = sym_integrate(&g_sym_pool, ast, var);
+                        if (!g_sym_pool.err && i_ast >= 0) {
+                            int efa = 0, efb = 0;
+                            double fa = sym_eval_ast(&g_sym_pool, i_ast, var, a, &efa);
+                            double fb = sym_eval_ast(&g_sym_pool, i_ast, var, b, &efb);
+                            if (!efa && !efb && isfinite(fb - fa)) {
+                                nspire_format_num(fb - fa, out_buf, out_cap);
+                                return 1;
+                            }
+                        }
+                    }
                     char expr_x[256];
                     substitute_var_with_x(args[0], var, expr_x, sizeof(expr_x));
                     double val = simpson_integrate(expr_x, a, b, &ei);
@@ -1760,37 +2147,39 @@ static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap)
                     nspire_format_num(val, out_buf, out_cap);
                     return 1;
                 }
-                SymPool sp = { .count = 0, .err = 0 };
-                SymParser pr = { args[0], &sp, 0 };
+                g_sym_pool.count = 0;
+                g_sym_pool.err = 0;
+                SymParser pr = { args[0], &g_sym_pool, 0 };
                 int ast = sym_parse_expr(&pr);
                 sym_skip_ws(&pr);
-                if (sp.err || *pr.p != '\0') {
+                if (g_sym_pool.err || *pr.p != '\0') {
                     snprintf(out_buf, out_cap, "int syntax err");
                     return 0;
                 }
-                int i_ast = sym_integrate(&sp, ast, var);
-                if (sp.err || i_ast < 0) {
+                int i_ast = sym_integrate(&g_sym_pool, ast, var);
+                if (g_sym_pool.err || i_ast < 0) {
                     snprintf(out_buf, out_cap, "int unsupported");
                     return 0;
                 }
                 size_t pos = 0;
                 out_buf[0] = '\0';
-                sym_format(&sp, i_ast, 0, out_buf, out_cap, &pos);
+                sym_format(&g_sym_pool, i_ast, 0, out_buf, out_cap, &pos);
                 return 1;
             }
             if (ident_eq_ci(s, cmd_len, "expand") && argc >= 1) {
-                SymPool sp = { .count = 0, .err = 0 };
-                SymParser pr = { args[0], &sp, 0 };
+                g_sym_pool.count = 0;
+                g_sym_pool.err = 0;
+                SymParser pr = { args[0], &g_sym_pool, 0 };
                 int ast = sym_parse_expr(&pr);
                 sym_skip_ws(&pr);
-                if (sp.err || *pr.p != '\0') {
+                if (g_sym_pool.err || *pr.p != '\0') {
                     snprintf(out_buf, out_cap, "expand syntax err");
                     return 0;
                 }
                 char var[16];
-                detect_primary_var(&sp, ast, var, sizeof(var));
+                detect_primary_var(&g_sym_pool, ast, var, sizeof(var));
                 Poly poly;
-                if (!sym_to_poly(&sp, ast, var, &poly)) {
+                if (!sym_to_poly(&g_sym_pool, ast, var, &poly)) {
                     snprintf(out_buf, out_cap, "expand non-poly");
                     return 0;
                 }
@@ -1912,14 +2301,7 @@ static void sanitize_ti_math_utf8(const char *src, char *dst, size_t cap) {
     dst[j] = '\0';
 }
 
-static int try_ti_lua_cas(const char *expr, char *out_buf, size_t out_cap) {
-    if (!nl_hassyscall(nl_lua_getstate)) {
-        return 0;
-    }
-    lua_State *L = nl_lua_getstate();
-    if (!L) {
-        return 0;
-    }
+static int try_ti_lua_eval_one(lua_State *L, const char *query, char *out_buf, size_t out_cap) {
     int top = lua_gettop(L);
     lua_getfield(L, LUA_GLOBALSINDEX, "math");
     if (lua_type(L, -1) != LUA_TTABLE) {
@@ -1931,7 +2313,7 @@ static int try_ti_lua_cas(const char *expr, char *out_buf, size_t out_cap) {
         lua_settop(L, top);
         return 0;
     }
-    lua_pushstring(L, expr);
+    lua_pushstring(L, query);
     if (lua_pcall(L, 1, 2, 0) != 0) {
         lua_settop(L, top);
         return 0;
@@ -1947,7 +2329,27 @@ static int try_ti_lua_cas(const char *expr, char *out_buf, size_t out_cap) {
     }
     sanitize_ti_math_utf8(raw, out_buf, out_cap);
     lua_settop(L, top);
-    return (out_buf[0] != '\0') ? 1 : 0;
+    if (out_buf[0] == '\0' || strncmp(out_buf, "Error", 5) == 0 ||
+        strncmp(out_buf, "undef", 5) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int try_ti_lua_cas(const char *expr, char *out_buf, size_t out_cap) {
+    if (!nl_hassyscall(nl_lua_getstate)) {
+        return 0;
+    }
+    lua_State *L = nl_lua_getstate();
+    if (!L || !expr || expr[0] == '\0') {
+        return 0;
+    }
+    char wrapped[320];
+    snprintf(wrapped, sizeof(wrapped), "string(%s)", expr);
+    if (try_ti_lua_eval_one(L, wrapped, out_buf, out_cap)) {
+        return 1;
+    }
+    return try_ti_lua_eval_one(L, expr, out_buf, out_cap);
 }
 #endif
 
