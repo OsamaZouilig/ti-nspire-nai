@@ -27,13 +27,13 @@ All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.2` is a p
 | **TI-Nspire CX CAS** *(Nover 3 overclocked)* | ~220–240 MHz *(stock 132 MHz)* | ~24 MB | **20.59 MMAC/s** *(baseline)* | **~0.93–1.66 tok/s** *(`v1.0`)* |
 | **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(stock)* | **22 MB** (`23,068,672` B, `errs=0`, checksum `0x338578C4`) | **48.14 MMAC/s** *(262,144,000 MACs in 5,445 ms, 178,433 ticks @ 32,768 Hz, `CX2=1` `SMLABB` — up from 35.54 MMAC/s / 7,375 ms)* | **1.60 tok/s** *(est. 15M-param @ ~30M MACs/tok; `v1.0` baseline 1.10 tok/s)* |
 
-> **What's New in `v2.2` (`nspire-llm/cas_bridge.c`, `ui.c`, `main.c`, `Makefile` — `263,980` B `nspire_llm.tns`):**
+> **What's New in `v2.2` (`nspire-llm/cas_bridge.c`, `ui.c`, `main.c`, `Makefile` — `261,336` B `nspire_llm.tns`):**
 > - **Full Symbolic Integration + Native TI-OS CAS Hook (`cas_bridge.c`):**
 >   - **TI-OS CAS Priority Hook (`string(<expr>)`):** When hosted in an OS Lua context (`nl_lua_getstate() != NULL`), routes `<cas>...</cas>` through `math.evalStr("string(" + expr + ")")` first for exact OS radicals/identities (`sqrt(2)/2`), with automatic clean fallback to the embedded C CAS engine on standalone `.tns` launches or non-CAS calculators.
 >   - **Upgraded Embedded C Symbolic Integrator (`cas_integrate`):** Adds LIATE tabular/recursive **integration by parts** (`x^n*sin(ax+b)`, `x^n*cos(ax+b)`, `x^n*exp(ax+b)`, `x^n*ln(x)` — e.g. `integrate(x*sin(x), x) -> -x*cos(x) + sin(x)` and `integrate(x*exp(2*x), x) -> (2*x - 1)*exp(2*x)/4`), `1/(x^2 + a^2) -> atan(x/a)/a`, `sqrt(ax+b)`, linear substitution `f(a*x+b)`, and exact definite integrals `$F(b) - F(a)$` with Simpson fallback.
 > - **Interactive Full-Screen `<plot>` Viewer (`320x240` Trace, Root Finder & Zoom):** Press `Enter` or click when an inline `<plot>` bubble is visible to open full-screen graphing with live vertical trace crosshair (`Left`/`Right` or horizontal touchpad slide) + `[ZERO x=...]` root detection in the top HUD, `2x` / `0.5x` zoom around cursor (`+`/`Up` and `-`/`Down`), `TAB` gridlines/bounds toggle, and `ESC` return.
-> - **Export Session Notes & CAS Proofs (`Ctrl+S`):** Press `Ctrl+S` (or select `Export Chat (.tns)` in `MENU`) to write every user question, AI answer, `<calc>`/`<cas>` derivation, and `<plot>` domain to `/documents/nspire-llm/nAI_notes.txt.tns` with an on-screen confirmation toast.
-> - **Sliding 2-Turn KV Context Window:** Retains up to `64` anchor tokens from the immediately preceding turn (`user` + `result`) at the start of the `256`-token KV window while reserving `>= 192` fresh tokens for follow-up questions (`"what if current doubles?"`, `"now plot its derivative"`), with `DOC` wiping chat + KV + anchor completely.
+> - **Export Session Notes & CAS Proofs (`Ctrl+S`):** Press `Ctrl+S` (or select `Export Chat (.tns)` in `MENU`) to write every user question, AI answer, `<calc>`/`<cas>` derivation, and `<plot>` domain into the app's launch folder (derived dynamically from `argv[0]`, falling back to `/documents/`) as both a valid uncompressed PKZIP TI-Nspire Notes document (`nAI_notes.tns` with `Document.xml` + `Problem1.xml`) and `nAI_notes.txt.tns`, verifying `fwrite`/`fflush`/`fclose` before showing the confirmation toast.
+> - **Sliding 2-Turn KV Context Window & Plot Follow-Ups:** Retains up to `64` anchor tokens from the immediately preceding turn (`user` + `result`) at the start of the `256`-token KV window while reserving `>= 192` fresh tokens for follow-up questions (`"what if current doubles?"`, `"plot its derivative"`, `"plot it"`), tracks `g_last_math_expr` to resolve derivative/integral plot references automatically (falling through to the LLM if non-plottable), and wipes chat + KV + anchor completely on `DOC`.
 > - **Architecture, Quantization & `SMLABB` Engine (`v2.1` weights + `v2.2` C runtime):** `35.93M` Llama (`dim=512`, `hidden_dim=1408`, `12` layers, `8` heads, `2` KV heads, `V=4096`, `seq=256`), `NSQ4` `Q4_0` (`20,252,716` B / `19.31 MiB`, `~20.44 MiB` total RAM `< 22 MiB`), `144` `smlabb`/`smlabt` + `37` `smlal` zero-spill inner loop instructions, `forward_batch2` weight reuse, `32`-byte L1 alignment, static `16 KB` STEM speculative decoder, and all `v2.1` native RGB565 palettes/touchpad controls.
 > - Earlier CX CAS numbers (`20.59 MMAC/s`, `~0.93–1.66 tok/s`) were measured with **Nover 3 overclocking active (~220–240 MHz)** rather than stock 132 MHz.
 
@@ -42,7 +42,7 @@ All `.tns` binaries run **natively out-of-the-box** under Ndless—`v2.2` is a p
 All checks compiled cleanly (`-Wall -Wextra`) and passed against exported `v2.1` `NSQ4` EN and FR checkpoints (`test_v22_host.c`):
 
 - **Symbolic Integration Tests:** `integrate(x*sin(x), x) -> -x*cos(x) + sin(x)`, `integrate(x*exp(2*x), x) -> (2*x - 1)*exp(2*x)/4`, `integrate(x*cos(x), x) -> x*sin(x) + cos(x)`, `integrate(1/(x^2 + 4), x) -> atan(x/2)/2`, `integrate(sin(3*x + 1), x) -> -cos(3*x + 1)/3`, `integrate(sqrt(x), x) -> 2*x^(3/2)/3`, `integrate(x*ln(x), x) -> x^2*(2*ln(x) - 1)/4`, `integrate(x*sin(x), x, 0, pi) -> 3.14159`.
-- **Full-Screen `<plot>` Viewer & `Ctrl+S` Export:** Verified 320x240 trace `(x, y)` coordinates, bisection root finder (`x^2 - 4` zero at `x = 2`), 2x/0.5x zoom bounds around cursor, `UI_ACT_EXPORT` hotkey, and `.txt.tns` file contents (`[CAS]` + `[PLOT]` proof dump).
+- **Full-Screen `<plot>` Viewer & `Ctrl+S` Export:** Verified 320x240 trace `(x, y)` coordinates, bisection root finder (`x^2 - 4` zero at `x = 2`), 2x/0.5x zoom bounds around cursor, `UI_ACT_EXPORT` hotkey, `argv[0]` directory resolution, valid PKZIP/CRC32 `nAI_notes.tns` (`Document.xml` + `Problem1.xml`, `unzip -t` OK) + `nAI_notes.txt.tns`, and `"integral of x*sin(x)"` → `"plot its derivative"` (`x*sin(x)`).
 - **Sliding 2-Turn KV Anchor + Full EN/FR `NSQ4` Parity:** Verified `anchor=38` (EN) / `anchor=33` (FR) `<= 64` tokens, `>= 192` fresh follow-up tokens, clean `DOC` wipe, `[ALIGN OK]` 32-byte alignment, and 100% bit-for-bit greedy parity with `forward()`.
 
 Examples on the Calculator (`v2.2`)
@@ -87,7 +87,7 @@ What's in This Repo
 
 How to Install & Run (Prebuilt Zip — `v2.2`)
 
-- **English `v2.2` (`nspire-llm-v2.2-en.zip`, `18.06 MiB` / `18,939,651` B)**, **French `v2.2` (`nspire-llm-v2.2-fr.zip`, `18.04 MiB` / `18,917,645` B)**, and **Dual-Language EN+FR `v2.2` (`nspire-llm-v2.2-en-fr.zip`, `35.93 MiB` / `37,678,419` B, pre-packed in `nspire-llm/`)** each bundle the upgraded `v2.2` `nspire_llm.tns` (`263,980` B), `bench.tns` (`88,124` B), and our `v2.1` `280K` `Q4_0` STE-QAT `model_q4.bin.tns` (`20,252,716` B / `19.31 MiB`) + `tokenizer.bin.tns`.
+- **English `v2.2` (`nspire-llm-v2.2-en.zip`, `18.06 MiB` / `18,941,370` B)**, **French `v2.2` (`nspire-llm-v2.2-fr.zip`, `18.04 MiB` / `18,919,364` B)**, and **Dual-Language EN+FR `v2.2` (`nspire-llm-v2.2-en-fr.zip`, `35.93 MiB` / `37,680,138` B, pre-packed in `nspire-llm/`)** each bundle the upgraded `v2.2` `nspire_llm.tns` (`261,336` B), `bench.tns` (`88,124` B), and our `v2.1` `280K` `Q4_0` STE-QAT `model_q4.bin.tns` (`20,252,716` B / `19.31 MiB`) + `tokenizer.bin.tns`.
 - Upgrading from `v2.1`? Just overwrite `/documents/nspire-llm/nspire_llm.tns` with **`nspire_llm_v2.2.tns`** (your existing `model_q4.bin.tns` and `tokenizer.bin.tns` files work unchanged).
 
 1. Make sure Ndless is installed and active on your TI-Nspire CX / CX II CAS.
@@ -130,7 +130,7 @@ Commands & `v2.2` UI Controls Inside the App
 
 `Enter` / Touchpad click (with empty input & visible plot) — Open interactive **full-screen `320x240` `<plot>` viewer** (`Left`/`Right` or horizontal touchpad slide = trace cursor + `[ZERO x=...]` root HUD, `+`/`-` or `Up`/`Down` = `2x`/`0.5x` zoom, `TAB` = toggle gridlines/bounds, `ESC` = back to chat)
 
-`Ctrl+S` (or `/export`) — Export full conversation, `<calc>`/`<cas>` proofs, and `<plot>` ranges to `/documents/nspire-llm/nAI_notes.txt.tns` with confirmation toast
+`Ctrl+S` (or `/export`) — Export full conversation, `<calc>`/`<cas>` proofs, and `<plot>` ranges into the app launch folder (from `argv[0]`, fallback `/documents/`) as both `nAI_notes.tns` (valid PKZIP/XML Notes document) and `nAI_notes.txt.tns` with confirmation toast
 
 `trig` — Open 2×3 trig drop-down palette (`sin(`, `cos(`, `tan(`, `asin(`, `acos(`, `atan(`) with D-pad / Touchpad glide + `Enter`/`Click` insertion
 

@@ -108,10 +108,26 @@ static void test_plot_viewer_and_export(void) {
     memset(g_mock_keys, 0, sizeof(g_mock_keys));
     ui_poll_input(&ui, pbuf, sizeof(pbuf));
 
-    /* Export session notes and verify file contents */
-    const char *tmp_path = "/tmp/v22_host_notes.txt.tns";
-    assert(export_chat_notes(&ui, tmp_path) == 1);
-    FILE *f = fopen(tmp_path, "rb");
+    /* Verify argv[0] launch directory extraction & fallback */
+    init_app_dir("/documents/custom_ai/nspire_llm.tns");
+    assert(strcmp(g_app_dir, "/documents/custom_ai") == 0);
+    init_app_dir("nspire_llm.tns");
+    assert(strcmp(g_app_dir, "/documents/nspire-llm") == 0);
+
+    /* Export valid PKZIP .tns Notes document + .txt.tns file */
+    char saved_path[256];
+    assert(export_chat_notes_to_dir(&ui, "/tmp/v22_export_test", saved_path, sizeof(saved_path)) == 1);
+    assert(strstr(saved_path, "nAI_notes.tns") != NULL);
+
+    FILE *fz = fopen("/tmp/v22_export_test/nAI_notes.tns", "rb");
+    assert(fz != NULL);
+    unsigned char zbuf[16384];
+    size_t zlen = fread(zbuf, 1, sizeof(zbuf), fz);
+    fclose(fz);
+    assert(zlen > 120);
+    assert(zbuf[0] == 'P' && zbuf[1] == 'K' && zbuf[2] == 3 && zbuf[3] == 4);
+
+    FILE *f = fopen("/tmp/v22_export_test/nAI_notes.txt.tns", "rb");
     assert(f != NULL);
     char content[4096];
     size_t nread = fread(content, 1, sizeof(content) - 1, f);
@@ -121,9 +137,10 @@ static void test_plot_viewer_and_export(void) {
     assert(strstr(content, "nAI v2.2") != NULL);
     assert(strstr(content, "-x*cos(x) + sin(x)") != NULL);
     assert(strstr(content, "[PLOT] y = x^2 - 4") != NULL);
-    ui_show_toast(&ui, "Saved to " EXPORT_NOTES_PATH);
+    ui_show_toast(&ui, saved_path);
     ui_render(&ui);
-    printf("  [OK] Plot trace/root/zoom + Ctrl+S export (%zu bytes) verified.\n", nread);
+    printf("  [OK] Plot trace/root/zoom + argv[0] + .tns ZIP (%zu B) & .txt.tns (%zu B) export verified.\n",
+           zlen, nread);
 }
 
 static void verify_alignment(const Model *m, const RunState *s) {
@@ -235,15 +252,35 @@ static void test_model_parity_and_sliding_ctx(const char *lang, const char *mpat
     printf("  [SLIDING KV OK] anchor=%d tokens (<=64), turn2_prompt=%d tokens (leaves %d fresh)\n",
            anchor_toks, g_last_prompt_tokens, MAX_SEQ_LEN - g_last_prompt_tokens);
 
-    /* DOC full clear wipes visual chat, KV cache, and TurnAnchor */
+    /* DOC full clear wipes visual chat, KV cache, TurnAnchor, and g_last_math_expr */
     reset_kv_cache(&s, &m.cfg);
     reset_turn_anchor();
     ui_clear_msgs(&ui);
     assert(g_turn_anchor.valid == 0);
     assert(g_turn_anchor.n_tokens == 0);
+    assert(g_last_math_expr[0] == '\0');
     assert(s.kv_pos == 0);
     assert(ui.msg_count == 0);
-    printf("  [DOC CLEAR OK] anchor, KV cache, and chat cleared cleanly.\n");
+
+    /* Bug 2 test: integral of x*sin(x) -> "plot its derivative" (x*sin(x)) + non-expr fallback */
+    assert(ui_can_plot("its derivative") == 0);
+    run_direct_cas(&tok, &ui, "cas integrate(x*sin(x), x)", "integrate(x*sin(x), x)");
+    assert(strcmp(g_last_math_expr, "-x*cos(x) + sin(x)") == 0);
+    char resolved_plot[160];
+    assert(resolve_plot_followup("its derivative", resolved_plot, sizeof(resolved_plot)) == 1);
+    assert(ui_can_plot(resolved_plot) == 1);
+    int ev_err = 0;
+    double y_test = nspire_eval_expr(resolved_plot, 1.3, 1, &ev_err);
+    assert(ev_err == 0 && fabs(y_test - 1.3 * sin(1.3)) < 1e-6);
+    run_direct_plot(&tok, &ui, "plot its derivative", resolved_plot);
+    assert(ui.msgs[ui.msg_count - 1].plot.active == 1);
+
+    char resolved_it[160];
+    assert(resolve_plot_followup("it", resolved_it, sizeof(resolved_it)) == 1);
+    assert(ui_can_plot(resolved_it) == 1);
+    printf("  [PLOT FOLLOWUP OK] integral(x*sin(x)) -> plot its derivative -> %s (y(1.3)=%.6f)\n",
+           resolved_plot, y_test);
+    printf("  [DOC CLEAR OK] anchor, KV cache, math expr, and chat cleared cleanly.\n");
 
     free_run_state(&s);
     free_tokenizer(&tok);

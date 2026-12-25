@@ -229,6 +229,8 @@ void ui_msg_set_calc_pending(UIState *ui, int idx, int pending);
 void ui_msg_add_calc(UIState *ui, int idx, const char *expr, const char *result);
 /* Bind a resolved TI-Nspire CAS pill (cyan) + `CAS:` drawer entry to message `idx`. */
 void ui_msg_add_cas(UIState *ui, int idx, const char *expr, const char *result);
+/* Return 1 if `spec` (`"expr"` or `"expr, xmin, xmax"`) is valid and yields >= 2 finite points. */
+int  ui_can_plot(const char *spec);
 /* Sample and attach an inline `<plot>` graph (`"expr"` or `"expr, xmin, xmax"`). Returns 1 on success. */
 int  ui_msg_set_plot(UIState *ui, int idx, const char *spec);
 /* Open full-screen interactive 320x240 plot viewer with trace cursor and zoom. */

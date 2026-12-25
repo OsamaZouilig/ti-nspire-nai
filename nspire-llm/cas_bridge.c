@@ -710,6 +710,15 @@ static int sym_mul(SymPool *sp, int a, int b) {
     if (sym_is_zero(sp, a) || sym_is_zero(sp, b)) return sym_num(sp, 0.0);
     if (sym_is_one(sp, a)) return b;
     if (sym_is_one(sp, b)) return a;
+    if (sp->nodes[a].kind == SYM_NEG && sp->nodes[b].kind == SYM_NEG) {
+        return sym_mul(sp, sp->nodes[a].left, sp->nodes[b].left);
+    }
+    if (sp->nodes[a].kind == SYM_NEG) {
+        return sym_neg(sp, sym_mul(sp, sp->nodes[a].left, b));
+    }
+    if (sp->nodes[b].kind == SYM_NEG) {
+        return sym_neg(sp, sym_mul(sp, a, sp->nodes[b].left));
+    }
     if (sp->nodes[a].kind == SYM_NUM && sp->nodes[b].kind == SYM_NUM) {
         return sym_num(sp, sp->nodes[a].num * sp->nodes[b].num);
     }

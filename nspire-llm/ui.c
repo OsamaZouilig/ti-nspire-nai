@@ -875,13 +875,9 @@ static int plot_sample_and_scale(const char *expr, double xmin, double xmax,
     return 1;
 }
 
-int ui_msg_set_plot(UIState *ui, int idx, const char *spec) {
-    if (!ui || idx < 0 || idx >= ui->msg_count || !spec) {
-        return 0;
-    }
-    UIMsg *m = &ui->msgs[idx];
-    memset(&m->plot, 0, sizeof(m->plot));
-
+static int plot_parse_spec(const char *spec, char *out_expr, size_t expr_cap,
+                           double *out_xmin, double *out_xmax) {
+    if (!spec || !out_expr || expr_cap == 0) return 0;
     char buf[160];
     snprintf(buf, sizeof(buf), "%s", spec);
     plot_trim(buf);
@@ -921,14 +917,45 @@ int ui_msg_set_plot(UIState *ui, int idx, const char *spec) {
         xmax = 10.0;
     }
 
-    double ys[UI_PLOT_W];
-    uint8_t valid[UI_PLOT_W];
+    snprintf(out_expr, expr_cap, "%.127s", parts[0]);
+    *out_xmin = xmin;
+    *out_xmax = xmax;
+    return 1;
+}
+
+int ui_can_plot(const char *spec) {
+    char expr[128];
+    double xmin = -10.0, xmax = 10.0;
+    if (!plot_parse_spec(spec, expr, sizeof(expr), &xmin, &xmax)) {
+        return 0;
+    }
+    double ys[32];
+    uint8_t valid[32];
     double ymin = -1.0, ymax = 1.0;
-    if (!plot_sample_and_scale(parts[0], xmin, xmax, UI_PLOT_W, ys, valid, &ymin, &ymax)) {
+    return plot_sample_and_scale(expr, xmin, xmax, 32, ys, valid, &ymin, &ymax);
+}
+
+int ui_msg_set_plot(UIState *ui, int idx, const char *spec) {
+    if (!ui || idx < 0 || idx >= ui->msg_count || !spec) {
+        return 0;
+    }
+    UIMsg *m = &ui->msgs[idx];
+    memset(&m->plot, 0, sizeof(m->plot));
+
+    char expr[128];
+    double xmin = -10.0, xmax = 10.0;
+    if (!plot_parse_spec(spec, expr, sizeof(expr), &xmin, &xmax)) {
         return 0;
     }
 
-    snprintf(m->plot.expr, sizeof(m->plot.expr), "%.71s", parts[0]);
+    double ys[UI_PLOT_W];
+    uint8_t valid[UI_PLOT_W];
+    double ymin = -1.0, ymax = 1.0;
+    if (!plot_sample_and_scale(expr, xmin, xmax, UI_PLOT_W, ys, valid, &ymin, &ymax)) {
+        return 0;
+    }
+
+    snprintf(m->plot.expr, sizeof(m->plot.expr), "%.71s", expr);
     m->plot.xmin = xmin;
     m->plot.xmax = xmax;
     m->plot.ymin = ymin;

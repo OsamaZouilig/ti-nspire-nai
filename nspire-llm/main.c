@@ -46,8 +46,34 @@
 #define LEGACY_MODEL_Q4_PATH  "/documents/nspire-llm/model_q4.bin.tns"
 #define LEGACY_MODEL_Q8_PATH  "/documents/nspire-llm/model_q8.bin.tns"
 #define LEGACY_TOKENIZER_PATH "/documents/nspire-llm/tokenizer.bin.tns"
-#define EXPORT_NOTES_PATH     "/documents/nspire-llm/nAI_notes.txt.tns"
+#define EXPORT_DOC_NAME       "nAI_notes.tns"
+#define EXPORT_TXT_NAME       "nAI_notes.txt.tns"
 #define ANCHOR_MAX_TOKENS     64
+
+static char g_app_dir[192] = "/documents/nspire-llm";
+
+static void init_app_dir(const char *argv0) {
+    if (!argv0 || argv0[0] == '\0') {
+        snprintf(g_app_dir, sizeof(g_app_dir), "/documents/nspire-llm");
+        return;
+    }
+    char tmp[192];
+    snprintf(tmp, sizeof(tmp), "%s", argv0);
+    char *s1 = strrchr(tmp, '/');
+    char *s2 = strrchr(tmp, '\\');
+    char *sep = (s1 && s2) ? ((s1 > s2) ? s1 : s2) : (s1 ? s1 : s2);
+    if (!sep) {
+        snprintf(g_app_dir, sizeof(g_app_dir), "/documents/nspire-llm");
+        return;
+    }
+    if (sep == tmp) {
+        g_app_dir[0] = '/';
+        g_app_dir[1] = '\0';
+        return;
+    }
+    *sep = '\0';
+    snprintf(g_app_dir, sizeof(g_app_dir), "%s", tmp);
+}
 
 #define Q8_MAGIC        0x3851534E /* "NSQ8" */
 #define Q8_VERSION      1
@@ -2550,6 +2576,29 @@ static void update_live_tok_status(UIState *ui, const NspireTimer *timer,
     ui_set_status(ui, st_buf);
 }
 
+static char g_last_math_expr[160];
+
+static void record_last_math_expr(const char *expr) {
+    if (!expr || expr[0] == '\0') return;
+    char norm[160];
+    ui_normalize_to_ascii(expr, norm, sizeof(norm));
+    size_t st = 0;
+    while (norm[st] != '\0' && isspace((unsigned char)norm[st])) st++;
+    if (st > 0) memmove(norm, norm + st, strlen(norm + st) + 1);
+    size_t n = strlen(norm);
+    while (n > 0 && isspace((unsigned char)norm[n - 1])) norm[--n] = '\0';
+    if (norm[0] == '\0') return;
+    if (strcmp(norm, "ERR") == 0 || strchr(norm, '=') != NULL ||
+        strstr(norm, "deg") != NULL || strstr(norm, "rad") != NULL ||
+        strstr(norm, "ERR") != NULL || strstr(norm, "err") != NULL ||
+        strstr(norm, "unsupported") != NULL || strstr(norm, "solution") != NULL) {
+        return;
+    }
+    if (ui_can_plot(norm)) {
+        snprintf(g_last_math_expr, sizeof(g_last_math_expr), "%s", norm);
+    }
+}
+
 /*
  * Resolve a closed <calc>, <cas>, or <plot> span, update the AI bubble UI, and
  * feed the tool result back through forward() so the KV cache stays in sync.
@@ -2575,14 +2624,19 @@ static float *resolve_and_inject_tag(Model *m, RunState *s, const Tokenizer *tok
         snprintf(inject_str, sizeof(inject_str), " = %s%s", val_str, CALC_CLOSE_TAG);
     } else if (kind == TAG_STATE_IN_CAS) {
         char val_str[UI_CALC_RES_CAP];
-        if (!cas_eval(norm_expr, val_str, sizeof(val_str)) && val_str[0] == '\0') {
+        int cas_ok = cas_eval(norm_expr, val_str, sizeof(val_str));
+        if (!cas_ok && val_str[0] == '\0') {
             snprintf(val_str, sizeof(val_str), "ERR");
+        } else if (cas_ok) {
+            record_last_math_expr(val_str);
         }
         ui_msg_add_cas(ui, ai_idx, norm_expr, val_str);
         snprintf(inject_str, sizeof(inject_str), "%s", CAS_CLOSE_TAG);
     } else {
         if (!ui_msg_set_plot(ui, ai_idx, norm_expr)) {
             ui_msg_append_text(ui, ai_idx, " [plot err]");
+        } else if (ai_idx >= 0 && ai_idx < ui->msg_count && ui->msgs[ai_idx].plot.active) {
+            record_last_math_expr(ui->msgs[ai_idx].plot.expr);
         }
         snprintf(inject_str, sizeof(inject_str), "%s", PLOT_CLOSE_TAG);
     }
@@ -2754,6 +2808,7 @@ static int        g_last_prompt_tokens = 0;
 
 static void reset_turn_anchor(void) {
     memset(&g_turn_anchor, 0, sizeof(g_turn_anchor));
+    g_last_math_expr[0] = '\0';
 }
 
 /* Flatten UIMsg text + inline calc/cas pills into clean plain ASCII. */
@@ -2818,40 +2873,266 @@ static void save_turn_anchor(const Tokenizer *tok, const char *user_ascii, const
     g_turn_anchor.valid = (n > 0) ? 1 : 0;
 }
 
-static int export_chat_notes(const UIState *ui, const char *path) {
-    if (!ui || !path || path[0] == '\0') return 0;
-    FILE *f = fopen(path, "w");
+/* =========================================================================
+ * TI-Nspire .tns Uncompressed PKZIP + Notes XML Exporter
+ * ========================================================================= */
+
+static uint32_t zip_crc32(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static void put_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static int fwrite_exact(const void *buf, size_t len, FILE *f, size_t *bytes_written) {
+    if (len == 0) return 1;
+    size_t w = fwrite(buf, 1, len, f);
+    if (w != len) return 0;
+    *bytes_written += w;
+    return 1;
+}
+
+static int write_zip_2files(const char *path,
+                            const char *name1, const void *data1, size_t len1,
+                            const char *name2, const void *data2, size_t len2) {
+    FILE *f = fopen(path, "wb");
     if (!f) return 0;
 
-    fprintf(f, "=== nAI v2.2 STEM Session Notes ===\n");
-    fprintf(f, "Pack: %s | CAS: %s\n\n",
-            ui->lang_badge[0] ? ui->lang_badge : "nAI", cas_backend_name());
+    uint16_t nlen1 = (uint16_t)strlen(name1);
+    uint16_t nlen2 = (uint16_t)strlen(name2);
+    uint32_t crc1 = zip_crc32(data1, len1);
+    uint32_t crc2 = zip_crc32(data2, len2);
+    uint32_t off1 = 0;
+    uint32_t off2 = 30u + (uint32_t)nlen1 + (uint32_t)len1;
+    uint32_t cd_off = off2 + 30u + (uint32_t)nlen2 + (uint32_t)len2;
+    uint32_t cd_size = (46u + (uint32_t)nlen1) + (46u + (uint32_t)nlen2);
+
+    uint8_t hdr[46];
+    size_t written = 0;
+    int ok = 1;
+
+    /* Entry 1 local header + payload */
+    memset(hdr, 0, sizeof(hdr));
+    put_u32_le(hdr + 0,  0x04034B50u);
+    put_u16_le(hdr + 4,  20u);
+    put_u16_le(hdr + 12, 0x5421u);
+    put_u32_le(hdr + 14, crc1);
+    put_u32_le(hdr + 18, (uint32_t)len1);
+    put_u32_le(hdr + 22, (uint32_t)len1);
+    put_u16_le(hdr + 26, nlen1);
+    ok = ok && fwrite_exact(hdr, 30, f, &written)
+            && fwrite_exact(name1, nlen1, f, &written)
+            && fwrite_exact(data1, len1, f, &written);
+
+    /* Entry 2 local header + payload */
+    memset(hdr, 0, sizeof(hdr));
+    put_u32_le(hdr + 0,  0x04034B50u);
+    put_u16_le(hdr + 4,  20u);
+    put_u16_le(hdr + 12, 0x5421u);
+    put_u32_le(hdr + 14, crc2);
+    put_u32_le(hdr + 18, (uint32_t)len2);
+    put_u32_le(hdr + 22, (uint32_t)len2);
+    put_u16_le(hdr + 26, nlen2);
+    ok = ok && fwrite_exact(hdr, 30, f, &written)
+            && fwrite_exact(name2, nlen2, f, &written)
+            && fwrite_exact(data2, len2, f, &written);
+
+    /* Central directory entries */
+    memset(hdr, 0, sizeof(hdr));
+    put_u32_le(hdr + 0,  0x02014B50u);
+    put_u16_le(hdr + 4,  20u);
+    put_u16_le(hdr + 6,  20u);
+    put_u16_le(hdr + 14, 0x5421u);
+    put_u32_le(hdr + 16, crc1);
+    put_u32_le(hdr + 20, (uint32_t)len1);
+    put_u32_le(hdr + 24, (uint32_t)len1);
+    put_u16_le(hdr + 28, nlen1);
+    put_u32_le(hdr + 42, off1);
+    ok = ok && fwrite_exact(hdr, 46, f, &written)
+            && fwrite_exact(name1, nlen1, f, &written);
+
+    memset(hdr, 0, sizeof(hdr));
+    put_u32_le(hdr + 0,  0x02014B50u);
+    put_u16_le(hdr + 4,  20u);
+    put_u16_le(hdr + 6,  20u);
+    put_u16_le(hdr + 14, 0x5421u);
+    put_u32_le(hdr + 16, crc2);
+    put_u32_le(hdr + 20, (uint32_t)len2);
+    put_u32_le(hdr + 24, (uint32_t)len2);
+    put_u16_le(hdr + 28, nlen2);
+    put_u32_le(hdr + 42, off2);
+    ok = ok && fwrite_exact(hdr, 46, f, &written)
+            && fwrite_exact(name2, nlen2, f, &written);
+
+    /* End of central directory record */
+    uint8_t eocd[22];
+    memset(eocd, 0, sizeof(eocd));
+    put_u32_le(eocd + 0,  0x06054B50u);
+    put_u16_le(eocd + 8,  2u);
+    put_u16_le(eocd + 10, 2u);
+    put_u32_le(eocd + 12, cd_size);
+    put_u32_le(eocd + 16, cd_off);
+    ok = ok && fwrite_exact(eocd, 22, f, &written);
+
+    if (fflush(f) != 0 || ferror(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    return (ok && written > 0) ? 1 : 0;
+}
+
+static int write_text_file(const char *path, const char *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t written = 0;
+    int ok = fwrite_exact(data, len, f, &written);
+    if (fflush(f) != 0 || ferror(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    return (ok && written > 0) ? 1 : 0;
+}
+
+static void buf_append_raw(char *dst, size_t cap, size_t *pos, const char *s) {
+    if (!s || *pos + 1 >= cap) return;
+    size_t len = strlen(s);
+    if (len > cap - 1 - *pos) len = cap - 1 - *pos;
+    memcpy(dst + *pos, s, len);
+    *pos += len;
+    dst[*pos] = '\0';
+}
+
+static void xml_append_escaped(char *dst, size_t cap, size_t *pos, const char *s) {
+    if (!s) return;
+    for (size_t i = 0; s[i] != '\0' && *pos + 8 < cap; i++) {
+        char c = s[i];
+        if (c == '&')      buf_append_raw(dst, cap, pos, "&amp;");
+        else if (c == '<') buf_append_raw(dst, cap, pos, "&lt;");
+        else if (c == '>') buf_append_raw(dst, cap, pos, "&gt;");
+        else if (c == '"') buf_append_raw(dst, cap, pos, "&quot;");
+        else if (c == '\'')buf_append_raw(dst, cap, pos, "&apos;");
+        else if ((unsigned char)c >= 0x20u || c == '\n') {
+            dst[(*pos)++] = c;
+            dst[*pos] = '\0';
+        }
+    }
+}
+
+static char g_export_txt[8192];
+static char g_export_prob[14336];
+
+static void build_export_payloads(const UIState *ui, size_t *out_txt_len,
+                                  size_t *out_prob_len) {
+    size_t tpos = 0;
+    g_export_txt[0] = '\0';
+    char hdr[160];
+    snprintf(hdr, sizeof(hdr),
+             "=== nAI v2.2 STEM Session Notes ===\nPack: %s | CAS: %s\n\n",
+             ui->lang_badge[0] ? ui->lang_badge : "nAI", cas_backend_name());
+    buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, hdr);
 
     for (int i = 0; i < ui->msg_count; i++) {
         const UIMsg *m = &ui->msgs[i];
         char plain[UI_MSG_MAX_TEXT * 2];
         format_msg_plain_ascii(m, plain, sizeof(plain));
-        fprintf(f, "[%s] %s\n", m->is_ai ? "nAI" : "User", plain);
+        char line[UI_MSG_MAX_TEXT * 2 + 32];
+        snprintf(line, sizeof(line), "[%s] %s\n", m->is_ai ? "nAI" : "User", plain);
+        buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, line);
 
         for (int k = 0; k < m->n_calcs; k++) {
             char pe[UI_CALC_EXPR_CAP * 2], pr[UI_CALC_RES_CAP * 2];
             ui_normalize_to_ascii(m->calcs[k].expr, pe, sizeof(pe));
             ui_normalize_to_ascii(m->calcs[k].result, pr, sizeof(pr));
-            fprintf(f, "  [%s] %s = %s\n", m->calcs[k].is_cas ? "CAS" : "CALC", pe, pr);
+            snprintf(line, sizeof(line), "  [%s] %s = %s\n",
+                     m->calcs[k].is_cas ? "CAS" : "CALC", pe, pr);
+            buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, line);
         }
         if (m->plot.active) {
             char px[96];
             ui_normalize_to_ascii(m->plot.expr, px, sizeof(px));
-            fprintf(f, "  [PLOT] y = %s, domain [%.6g, %.6g]\n",
-                    px, m->plot.xmin, m->plot.xmax);
+            snprintf(line, sizeof(line), "  [PLOT] y = %s, domain [%.6g, %.6g]\n",
+                     px, m->plot.xmin, m->plot.xmax);
+            buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, line);
         }
-        fprintf(f, "\n");
+        buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, "\n");
     }
 
-    int err = ferror(f);
-    fclose(f);
-    return err ? 0 : 1;
+    size_t ppos = 0;
+    g_export_prob[0] = '\0';
+    buf_append_raw(g_export_prob, sizeof(g_export_prob), &ppos,
+                   "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n"
+                   "<prob xmlns=\"urn:TI.Problem\" ver=\"1.0\">"
+                   "<card><wdgt type=\"TI.Notepad\" ver=\"1.0\"><text>");
+    xml_append_escaped(g_export_prob, sizeof(g_export_prob), &ppos, g_export_txt);
+    buf_append_raw(g_export_prob, sizeof(g_export_prob), &ppos,
+                   "</text></wdgt></card></prob>\n");
+
+    *out_txt_len = tpos;
+    *out_prob_len = ppos;
 }
+
+static int try_export_in_dir(const char *dir, size_t txt_len, size_t prob_len,
+                             char *out_saved_path, size_t out_cap) {
+    static const char DOC_XML[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n"
+        "<doc xmlns=\"urn:TI.Document\" ver=\"1.0\">"
+        "<settings><autoApprox>0</autoApprox></settings></doc>\n";
+
+    char zip_path[256], txt_path[256];
+    const char *sep = (dir[0] != '\0' && dir[strlen(dir) - 1] == '/') ? "" : "/";
+    snprintf(zip_path, sizeof(zip_path), "%s%s%s", dir, sep, EXPORT_DOC_NAME);
+    snprintf(txt_path, sizeof(txt_path), "%s%s%s", dir, sep, EXPORT_TXT_NAME);
+
+    int zip_ok = write_zip_2files(zip_path,
+                                  "Document.xml", DOC_XML, sizeof(DOC_XML) - 1,
+                                  "Problem1.xml", g_export_prob, prob_len);
+    int txt_ok = write_text_file(txt_path, g_export_txt, txt_len);
+
+    if (zip_ok) {
+        if (out_saved_path && out_cap > 0) snprintf(out_saved_path, out_cap, "%s", zip_path);
+        return 1;
+    }
+    if (txt_ok) {
+        if (out_saved_path && out_cap > 0) snprintf(out_saved_path, out_cap, "%s", txt_path);
+        return 1;
+    }
+    return 0;
+}
+
+static int export_chat_notes_to_dir(const UIState *ui, const char *dir,
+                                    char *out_saved_path, size_t out_cap) {
+    if (!ui) return 0;
+    if (out_saved_path && out_cap > 0) out_saved_path[0] = '\0';
+
+    size_t txt_len = 0, prob_len = 0;
+    build_export_payloads(ui, &txt_len, &prob_len);
+    if (txt_len == 0 || prob_len == 0) return 0;
+
+    const char *primary = (dir && dir[0] != '\0') ? dir : g_app_dir;
+    if (try_export_in_dir(primary, txt_len, prob_len, out_saved_path, out_cap)) {
+        return 1;
+    }
+    if (strcmp(primary, "/documents") != 0 &&
+        try_export_in_dir("/documents", txt_len, prob_len, out_saved_path, out_cap)) {
+        return 1;
+    }
+    return 0;
+}
+
+
 
 /*
  * Execute one full prompt-to-answer inference turn with sliding 2-turn KV retention:
@@ -3080,6 +3361,7 @@ static void run_direct_cas(const Tokenizer *tok, UIState *ui, const char *displa
 
     int ai_idx = ui_add_msg(ui, 1, "");
     ui_msg_add_cas(ui, ai_idx, expr, res_buf);
+    record_last_math_expr(res_buf);
     save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
     ui_set_status(ui, "CAS OK");
     ui_render(ui);
@@ -3093,10 +3375,66 @@ static void run_direct_plot(const Tokenizer *tok, UIState *ui, const char *displ
         ui_msg_append_text(ui, ai_idx, "Plot error: invalid expression or domain.");
         ui_set_status(ui, "PLOT ERR");
     } else {
+        if (ai_idx >= 0 && ai_idx < ui->msg_count && ui->msgs[ai_idx].plot.active) {
+            record_last_math_expr(ui->msgs[ai_idx].plot.expr);
+        }
         save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
         ui_set_status(ui, "PLOT OK");
     }
     ui_render(ui);
+}
+
+/*
+ * Resolve conversational plot back-references against `g_last_math_expr`:
+ *   - "its derivative" / "derivee" / "sa derivee" -> diff(g_last_math_expr, x)
+ *   - "its integral" / "integrale"                 -> integrate(g_last_math_expr, x)
+ *   - "it" / "that" / "the result" / "ca"          -> g_last_math_expr
+ * Returns 1 if resolved cleanly to a plottable expression in `out_expr`.
+ */
+static int resolve_plot_followup(const char *plot_arg, char *out_expr, size_t cap) {
+    if (!plot_arg || !out_expr || cap == 0 || g_last_math_expr[0] == '\0') {
+        return 0;
+    }
+    char key[128];
+    size_t j = 0;
+    for (size_t i = 0; plot_arg[i] != '\0' && j + 1 < sizeof(key); i++) {
+        char ch = (char)tolower((unsigned char)plot_arg[i]);
+        if (ch == '?' || ch == '!' || ch == '.') continue;
+        key[j++] = ch;
+    }
+    while (j > 0 && isspace((unsigned char)key[j - 1])) j--;
+    key[j] = '\0';
+    if (key[0] == '\0') return 0;
+
+    if (strstr(key, "derivative") != NULL || strstr(key, "derivee") != NULL) {
+        char cmd[224], cas_res[UI_CALC_RES_CAP];
+        snprintf(cmd, sizeof(cmd), "diff(%s, x)", g_last_math_expr);
+        if (cas_eval(cmd, cas_res, sizeof(cas_res)) && ui_can_plot(cas_res)) {
+            snprintf(out_expr, cap, "%s", cas_res);
+            return 1;
+        }
+        return 0;
+    }
+    if (strstr(key, "integral") != NULL || strstr(key, "integrale") != NULL ||
+        strstr(key, "primitive") != NULL) {
+        char cmd[224], cas_res[UI_CALC_RES_CAP];
+        snprintf(cmd, sizeof(cmd), "integrate(%s, x)", g_last_math_expr);
+        if (cas_eval(cmd, cas_res, sizeof(cas_res)) && ui_can_plot(cas_res)) {
+            snprintf(out_expr, cap, "%s", cas_res);
+            return 1;
+        }
+        return 0;
+    }
+    if (strcmp(key, "it") == 0 || strcmp(key, "that") == 0 ||
+        strcmp(key, "this") == 0 || strcmp(key, "the result") == 0 ||
+        strcmp(key, "result") == 0 || strcmp(key, "ca") == 0 ||
+        strcmp(key, "le resultat") == 0 || strcmp(key, "la fonction") == 0) {
+        if (ui_can_plot(g_last_math_expr)) {
+            snprintf(out_expr, cap, "%.95s", g_last_math_expr);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int starts_with_kw_ci(const char *s, const char *kw) {
@@ -3309,12 +3647,28 @@ static void handle_switch_lang(LangPack *active_lang, LangPack target,
     }
 }
 
+static void perform_export_notes(UIState *ui) {
+    char saved_path[256];
+    if (export_chat_notes_to_dir(ui, g_app_dir, saved_path, sizeof(saved_path))) {
+        char toast[128];
+        snprintf(toast, sizeof(toast), "Saved to %.110s", saved_path);
+        ui_show_toast(ui, toast);
+        ui_set_status(ui, "EXPORTED");
+    } else {
+        ui_show_toast(ui, "Export error: cannot write file");
+        ui_set_status(ui, "EXPORT ERR");
+    }
+    ui_render(ui);
+}
+
 #ifndef NSPIRE_HOST_TEST
-int main(void) {
+int main(int argc, char **argv) {
     Model model;
     RunState state;
     Tokenizer tok;
     LangPack active_lang = LANG_EN;
+
+    init_app_dir((argc > 0 && argv) ? argv[0] : NULL);
 
     memset(&model, 0, sizeof(model));
     memset(&state, 0, sizeof(state));
@@ -3358,14 +3712,7 @@ int main(void) {
             break;
         }
         if (act == UI_ACT_EXPORT) {
-            if (export_chat_notes(&g_ui, EXPORT_NOTES_PATH)) {
-                ui_show_toast(&g_ui, "Saved to " EXPORT_NOTES_PATH);
-                ui_set_status(&g_ui, "EXPORTED");
-            } else {
-                ui_show_toast(&g_ui, "Export failed");
-                ui_set_status(&g_ui, "EXPORT ERR");
-            }
-            ui_render(&g_ui);
+            perform_export_notes(&g_ui);
             continue;
         }
         if (act == UI_ACT_CLEAR) {
@@ -3411,14 +3758,7 @@ int main(void) {
         if (strcmp(ascii_cmd, "/quit") == 0 || strcmp(ascii_cmd, "/exit") == 0) {
             break;
         } else if (strcmp(ascii_cmd, "/export") == 0) {
-            if (export_chat_notes(&g_ui, EXPORT_NOTES_PATH)) {
-                ui_show_toast(&g_ui, "Saved to " EXPORT_NOTES_PATH);
-                ui_set_status(&g_ui, "EXPORTED");
-            } else {
-                ui_show_toast(&g_ui, "Export failed");
-                ui_set_status(&g_ui, "EXPORT ERR");
-            }
-            ui_render(&g_ui);
+            perform_export_notes(&g_ui);
         } else if (strcmp(ascii_cmd, "/clear") == 0) {
             reset_kv_cache(&state, &model.cfg);
             reset_turn_anchor();
@@ -3454,9 +3794,12 @@ int main(void) {
                 }
             } else if (starts_with_kw_ci(expr, "plot")) {
                 char *plot_e = trim_whitespace(expr + 4);
+                char resolved[160];
                 if (plot_e[0] == '\0') {
                     ui_add_msg(&g_ui, 1, "Usage: = plot <expr[, xmin, xmax]>");
                     ui_render(&g_ui);
+                } else if (resolve_plot_followup(plot_e, resolved, sizeof(resolved))) {
+                    run_direct_plot(&tok, &g_ui, cmd, resolved);
                 } else {
                     run_direct_plot(&tok, &g_ui, cmd, plot_e);
                 }
@@ -3475,11 +3818,19 @@ int main(void) {
         } else if (starts_with_kw_ci(ascii_cmd, "plot") || starts_with_kw_ci(ascii_cmd, "/plot")) {
             size_t off = (ascii_cmd[0] == '/') ? 5u : 4u;
             char *plot_e = trim_whitespace(ascii_cmd + off);
+            char resolved[160];
             if (plot_e[0] == '\0') {
                 ui_add_msg(&g_ui, 1, "Usage: plot <expr[, xmin, xmax]>");
                 ui_render(&g_ui);
-            } else {
+            } else if (resolve_plot_followup(plot_e, resolved, sizeof(resolved))) {
+                run_direct_plot(&tok, &g_ui, cmd, resolved);
+            } else if (ui_can_plot(plot_e)) {
                 run_direct_plot(&tok, &g_ui, cmd, plot_e);
+            } else if (ascii_cmd[0] == '/') {
+                run_direct_plot(&tok, &g_ui, cmd, plot_e);
+            } else {
+                format_stem_prompt(active_lang, &tok, ascii_cmd, formatted_prompt, sizeof(formatted_prompt));
+                run_generation(&model, &state, &tok, &g_ui, cmd, formatted_prompt);
             }
         } else if (strncmp(ascii_cmd, "/calc", 5) == 0 &&
                    (ascii_cmd[5] == '\0' || isspace((unsigned char)ascii_cmd[5]))) {

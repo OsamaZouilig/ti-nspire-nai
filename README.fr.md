@@ -27,13 +27,13 @@ Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — 
 | **TI-Nspire CX CAS** *(overclockée via Nover 3)* | ~220–240 MHz *(132 MHz d'origine)* | ~24 Mo | **20,59 MMAC/s** *(base)* | **~0,93–1,66 tok/s** *(`v1.0`)* |
 | **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(fréquence d'origine)* | **22 Mo** (`23 068 672` o, `errs=0`, checksum `0x338578C4`) | **48,14 MMAC/s** *(262 144 000 MAC en 5 445 ms, 178 433 ticks @ 32 768 Hz, `CX2=1` `SMLABB` — contre 35,54 MMAC/s / 7 375 ms)* | **1,60 tok/s** *(estimés sur 15M à ~30M MAC/tok ; référence `v1.0` 1,10 tok/s)* |
 
-> **Nouveautés `v2.2` (`nspire-llm/cas_bridge.c`, `ui.c`, `main.c`, `Makefile` — `nspire_llm.tns` `263 980` o) :**
+> **Nouveautés `v2.2` (`nspire-llm/cas_bridge.c`, `ui.c`, `main.c`, `Makefile` — `nspire_llm.tns` `261 336` o) :**
 > - **Intégration symbolique complète + pont CAS natif TI-OS (`cas_bridge.c`) :**
 >   - **Priorité au CAS natif TI-OS (`string(<expr>)`) :** En contexte Lua OS (`nl_lua_getstate() != NULL`), délègue `<cas>...</cas>` à `math.evalStr("string(" + expr + ")")` pour récupérer les formes exactes et radicaux (`sqrt(2)/2`), avec repli automatique propre vers le CAS C embarqué sur lancements natifs standalone ou modèles non-CAS.
 >   - **Intégrateur symbolique C amélioré (`cas_integrate`) :** Ajoute l'**intégration par parties LIATE** (`x^n*sin(ax+b)`, `x^n*cos(ax+b)`, `x^n*exp(ax+b)`, `x^n*ln(x)` — ex. `integrate(x*sin(x), x) -> -x*cos(x) + sin(x)` et `integrate(x*exp(2*x), x) -> (2*x - 1)*exp(2*x)/4`), `1/(x^2 + a^2) -> atan(x/a)/a`, `sqrt(ax+b)`, substitution linéaire `f(a*x+b)` et calcul exact des intégrales définies `$F(b) - F(a)$` (avec repli Simpson).
 > - **Visionneuse graphique `<plot>` plein écran (`320x240`, traceur, racines & zoom) :** Appuie sur `Entrée` ou clique au centre du Touchpad lorsqu'une courbe `<plot>` est visible pour ouvrir le traceur interactif 320×240 avec curseur vertical (`Gauche`/`Droite` ou glissement horizontal Touchpad), détection locale de zéro (`[ZERO x=...]`), zoom `2x`/`0,5x` centré (`+`/`Haut`, `-`/`Bas`), grille/bornes (`TAB`) et retour au chat (`ESC`).
-> - **Export de la session & preuves CAS (`Ctrl+S`) :** Appuie sur `Ctrl+S` (ou choisis `Exporter (.tns)` dans `MENU`) pour enregistrer prompts, réponses IA, preuves `<calc>`/`<cas>` et domaines `<plot>` dans `/documents/nspire-llm/nAI_notes.txt.tns` avec notification toast.
-> - **Fenêtre de contexte glissante sur 2 tours :** Conserve une ancre compacte (jusqu'à `64` tokens du tour précédent) en tête de la fenêtre KV de `256` tokens tout en réservant `>= 192` tokens frais pour les questions de suivi, avec effacement total via `DOC`.
+> - **Export de la session & preuves CAS (`Ctrl+S`) :** Appuie sur `Ctrl+S` (ou choisis `Exporter (.tns)` dans `MENU`) pour enregistrer prompts, réponses IA, preuves `<calc>`/`<cas>` et domaines `<plot>` dans le dossier de lancement (détecté via `argv[0]`, repli `/documents/`) au format `nAI_notes.tns` (conteneur PKZIP/XML Notes TI-Nspire valide avec `Document.xml` + `Problem1.xml`) ainsi que `nAI_notes.txt.tns`, avec vérification `fwrite`/`fflush`/`fclose` et notification toast.
+> - **Fenêtre de contexte glissante sur 2 tours & suivi de courbe :** Conserve une ancre compacte (jusqu'à `64` tokens du tour précédent) en tête de la fenêtre KV de `256` tokens tout en réservant `>= 192` tokens frais pour les questions de suivi (`"trace sa derivee"`, `"plot its derivative"`), mémorise `g_last_math_expr` pour résoudre automatiquement les références (avec repli LLM si non traçable), et efface tout via `DOC`.
 > - **Architecture, quantification & moteur `SMLABB` :** Poids `35,93M` `Q4_0` (`19,31 Mio`, `~20,44 Mio` RAM `< 22 Mio`), `144` instructions `smlabb`/`smlabt` + `37` `smlal` sans spill, `forward_batch2`, alignement 32 octets, décodeur spéculatif STEM `16 Ko` et contrôles natifs `v2.1`.
 > - Les mesures précédentes sur CX CAS (`20,59 MMAC/s`, `~0,93–1,66 tok/s`) ont été réalisées avec **l'overclocking Nover 3 actif (~220–240 MHz)** et non à 132 MHz d'origine.
 
@@ -42,7 +42,7 @@ Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — 
 Compilé avec `-Wall -Wextra` et validé via `test_v22_host.c` sur les modèles `v2.1` `NSQ4` EN et FR :
 
 - **Tests d'intégration symbolique :** `integrate(x*sin(x), x) -> -x*cos(x) + sin(x)`, `integrate(x*exp(2*x), x) -> (2*x - 1)*exp(2*x)/4`, `integrate(x*cos(x), x) -> x*sin(x) + cos(x)`, `integrate(1/(x^2 + 4), x) -> atan(x/2)/2`, `integrate(sin(3*x + 1), x) -> -cos(3*x + 1)/3`, `integrate(sqrt(x), x) -> 2*x^(3/2)/3`, `integrate(x*ln(x), x) -> x^2*(2*ln(x) - 1)/4`, `integrate(x*sin(x), x, 0, pi) -> 3.14159`.
-- **Traceur plein écran `<plot>` & export `Ctrl+S` :** Coordonnées `(x, y)` exactes, détection de racine par dichotomie (`x^2 - 4` en `x = 2`), zoom `2x`/`0,5x`, raccourci `UI_ACT_EXPORT` et vérification du fichier `.txt.tns`.
+- **Traceur plein écran `<plot>` & export `Ctrl+S` :** Coordonnées `(x, y)` exactes, détection de racine par dichotomie (`x^2 - 4` en `x = 2`), zoom `2x`/`0,5x`, raccourci `UI_ACT_EXPORT`, dossier `argv[0]`, conteneur PKZIP/CRC32 `nAI_notes.tns` (`Document.xml` + `Problem1.xml`, `unzip -t` OK) + `nAI_notes.txt.tns`, et `"integral of x*sin(x)"` → `"plot its derivative"` (`x*sin(x)`).
 - **Fenêtre glissante 2 tours + parité `NSQ4` EN/FR :** Ancre de `38` tokens (EN) / `33` tokens (FR) `<= 64`, `>= 192` tokens disponibles, reset complet `DOC`, alignement `[ALIGN OK]` sur 32 octets et parité gloutonne 100 % bit à bit avec `forward()`.
 
 Exemples sur la calculatrice (`v2.2`)
@@ -87,7 +87,7 @@ Contenu du dépôt
 
 Installation et utilisation (archive précompilée — `v2.2`)
 
-- **Anglais `v2.2` (`nspire-llm-v2.2-en.zip`, `18,06 Mio` / `18 939 651` o)**, **Français `v2.2` (`nspire-llm-v2.2-fr.zip`, `18,04 Mio` / `18 917 645` o)** et **Pack bilingue EN+FR `v2.2` (`nspire-llm-v2.2-en-fr.zip`, `35,93 Mio` / `37 678 419` o, dossier `nspire-llm/` prêt à copier)** contiennent l'exécutable `v2.2` `nspire_llm.tns` (`263 980` o), `bench.tns` (`88 124` o) et nos poids `v2.1` `Q4_0` `model_q4.bin.tns` (`20 252 716` o / `19,31 Mio`) + `tokenizer.bin.tns`.
+- **Anglais `v2.2` (`nspire-llm-v2.2-en.zip`, `18,06 Mio` / `18 941 370` o)**, **Français `v2.2` (`nspire-llm-v2.2-fr.zip`, `18,04 Mio` / `18 919 364` o)** et **Pack bilingue EN+FR `v2.2` (`nspire-llm-v2.2-en-fr.zip`, `35,93 Mio` / `37 680 138` o, dossier `nspire-llm/` prêt à copier)** contiennent l'exécutable `v2.2` `nspire_llm.tns` (`261 336` o), `bench.tns` (`88 124` o) et nos poids `v2.1` `Q4_0` `model_q4.bin.tns` (`20 252 716` o / `19,31 Mio`) + `tokenizer.bin.tns`.
 - Déjà sur `v2.1` ? Remplace simplement `/documents/nspire-llm/nspire_llm.tns` par **`nspire_llm_v2.2.tns`** (tes poids `model_q4.bin.tns` restent 100 % compatibles).
 
 1. Assure-toi que Ndless est installé et actif sur ta TI-Nspire CX / CX II CAS.
@@ -130,7 +130,7 @@ Commandes et contrôles UI `v2.2` dans l'application
 
 `Entrée` / Clic Touchpad (champ vide avec courbe visible) — Ouvrir la **visionneuse `<plot>` plein écran `320x240`** (`Gauche`/`Droite` ou glissement horizontal = curseur traceur + détection `[ZERO x=...]`, `+`/`-` ou `Haut`/`Bas` = zoom `2x`/`0,5x`, `TAB` = grille/bornes, `ESC` = retour)
 
-`Ctrl+S` (ou `/export`) — Exporter toute la session, les preuves `<calc>`/`<cas>` et les courbes dans `/documents/nspire-llm/nAI_notes.txt.tns` avec bannière de confirmation
+`Ctrl+S` (ou `/export`) — Exporter toute la session, les preuves `<calc>`/`<cas>` et les courbes dans le dossier de lancement (via `argv[0]`, repli `/documents/`) au format `nAI_notes.tns` (document Notes PKZIP/XML valide) et `nAI_notes.txt.tns` avec bannière de confirmation
 
 `trig` — Ouvrir la palette trigonométrique 2×3 (`sin(`, `cos(`, `tan(`, `asin(`, `acos(`, `atan(`) avec croix directionnelle / Touchpad + `Entrée`/`Clic`
 
