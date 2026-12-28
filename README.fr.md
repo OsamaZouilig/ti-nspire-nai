@@ -18,34 +18,36 @@ Chaque modèle de langue suit un **pré-entraînement WSD STEM sur 3,50 milliard
 2. Calculer et tracer en natif : Dès que le moteur C détecte `<calc>` ou `<cas>`, il met en pause la génération, évalue l'opération arithmétique ou CAS symbolique directement sur le processeur de la calculatrice et affiche une pilule interactive (`[ 300 > ]` en orange ou `[ 3*x^2 + 2 > ]` en cyan) dans la bulle — appuie sur `VAR` à tout moment pour ouvrir le tiroir de détail (`C:` / `CAS:`). `<plot>expr</plot>` trace une courbe RGB565 150x76 directement dans la bulle.
 3. Continuer la phrase : Le résultat exact est réinjecté proprement dans le cache KV du modèle pour qu'il termine sa réponse en plusieurs étapes (par ex. en enchaînant `abs(2+2i)` puis `angle(2+2i)` pour la forme polaire).
 
-## Architecture `v2.2` (mise à jour pur C), Quantification, Vitesse et Benchmarks Matériels
+## Refonte graphique `v2.3` Graphite + Instrument Teal, pont CAS TI-OS & Moteur pur C
 
-Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — la version `v2.2` est une mise à jour pur C du moteur, du CAS et de l'interface ciblant la **TI-Nspire CX II / CX II-T CAS** (`CX2=1`) tout en restant compatible avec les **TI-Nspire CX / CX CAS** d'origine (`CX2=0`), 100 % compatible avec nos modèles `v2.1` `35,93M` `Q4_0` EN & FR existants (`model_q4.bin.tns`).
+Tous les binaires `.tns` fonctionnent **nativement tels quels** sous Ndless — la version `v2.3` réunit une **refonte graphique complète `320x240` RGB565** adaptée de **`heydamir/unslop`** (CC BY 4.0, Damir Sokolovsky / `@heydamir`), un **pont CAS natif TI-OS via Lua** (`nAI_CAS.tns` + `nspire_llm.luax.tns` double mode), l'épinglage explicite **`@Out[k]`** pour les relances et les optimisations pur C ARM926EJ-S. Validé sur **TI-Nspire CX II-T CAS** physique (OS 5.3.0.564 + Ndless 5.3, `CX2=1`) et compatible **TI-Nspire CX / CX CAS** (`CX2=0`) avec vos poids `v2.1` `35,93M` `Q4_0` EN & FR existants (`model_q4.bin.tns`).
 
-| Modèle de calculatrice | Fréquence CPU | Tas `malloc()` contigu max | MatMul `INT8` brut (`512x512`) | Vitesse LLM 15M estimée / mesurée |
+| Modèle de calculatrice | Fréquence CPU | Tas `malloc()` contigu max | MatMul `INT8` brut (`512x512`) | Vitesse `35,93M` `Q4_0` (`v2.3`) mesurée / estimée |
 | --- | --- | --- | --- | --- |
 | **TI-Nspire CX CAS** *(overclockée via Nover 3)* | ~220–240 MHz *(132 MHz d'origine)* | ~24 Mo | **20,59 MMAC/s** *(base)* | **~0,93–1,66 tok/s** *(`v1.0`)* |
-| **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(fréquence d'origine)* | **22 Mo** (`23 068 672` o, `errs=0`, checksum `0x338578C4`) | **48,14 MMAC/s** *(262 144 000 MAC en 5 445 ms, 178 433 ticks @ 32 768 Hz, `CX2=1` `SMLABB` — contre 35,54 MMAC/s / 7 375 ms)* | **1,60 tok/s** *(estimés sur 15M à ~30M MAC/tok ; référence `v1.0` 1,10 tok/s)* |
+| **TI-Nspire CX II-T CAS** *(OS 5.3.0.564 + Ndless 5.3)* | 396 MHz *(fréquence d'origine)* | **22 Mo** (`23 068 672` o, `errs=0`, checksum `0x338578C4`) | **48,14 MMAC/s** *(262 144 000 MAC en 5 445 ms, 178 433 ticks @ 32 768 Hz, `CX2=1` `SMLABB`)* | **1,21 tok/s** décodage (`32t`, `26 375 ms`, `spec=5`), **1,52–1,53 tok/s** prefill (`21t`, `13 728–13 854 ms`) |
 
-> **Nouveautés `v2.2` (`nspire-llm/cas_bridge.c`, `ui.c`, `main.c`, `Makefile` — `nspire_llm.tns` `261 336` o) :**
-> - **Intégration symbolique complète + pont CAS natif TI-OS (`cas_bridge.c`) :**
->   - **Priorité au CAS natif TI-OS (`string(<expr>)`) :** En contexte Lua OS (`nl_lua_getstate() != NULL`), délègue `<cas>...</cas>` à `math.evalStr("string(" + expr + ")")` pour récupérer les formes exactes et radicaux (`sqrt(2)/2`), avec repli automatique propre vers le CAS C embarqué sur lancements natifs standalone ou modèles non-CAS.
->   - **Intégrateur symbolique C amélioré (`cas_integrate`) :** Ajoute l'**intégration par parties LIATE** (`x^n*sin(ax+b)`, `x^n*cos(ax+b)`, `x^n*exp(ax+b)`, `x^n*ln(x)` — ex. `integrate(x*sin(x), x) -> -x*cos(x) + sin(x)` et `integrate(x*exp(2*x), x) -> (2*x - 1)*exp(2*x)/4`), `1/(x^2 + a^2) -> atan(x/a)/a`, `sqrt(ax+b)`, substitution linéaire `f(a*x+b)` et calcul exact des intégrales définies `$F(b) - F(a)$` (avec repli Simpson).
-> - **Visionneuse graphique `<plot>` plein écran (`320x240`, traceur, racines & zoom) :** Appuie sur `Entrée` ou clique au centre du Touchpad lorsqu'une courbe `<plot>` est visible pour ouvrir le traceur interactif 320×240 avec curseur vertical (`Gauche`/`Droite` ou glissement horizontal Touchpad), détection locale de zéro (`[ZERO x=...]`), zoom `2x`/`0,5x` centré (`+`/`Haut`, `-`/`Bas`), grille/bornes (`TAB`) et retour au chat (`ESC`).
-> - **Export de la session & preuves CAS (`Ctrl+S`) :** Appuie sur `Ctrl+S` (ou choisis `Exporter (.tns)` dans `MENU`) pour enregistrer prompts, réponses IA, preuves `<calc>`/`<cas>` et domaines `<plot>` dans le dossier de lancement (détecté via `argv[0]`, repli `/documents/`) au format `nAI_notes.tns` (conteneur PKZIP/XML Notes TI-Nspire valide avec `Document.xml` + `Problem1.xml`) ainsi que `nAI_notes.txt.tns`, avec vérification `fwrite`/`fflush`/`fclose` et notification toast.
-> - **Fenêtre de contexte glissante sur 2 tours & suivi de courbe :** Conserve une ancre compacte (jusqu'à `64` tokens du tour précédent) en tête de la fenêtre KV de `256` tokens tout en réservant `>= 192` tokens frais pour les questions de suivi (`"trace sa derivee"`, `"plot its derivative"`), mémorise `g_last_math_expr` pour résoudre automatiquement les références (avec repli LLM si non traçable), et efface tout via `DOC`.
-> - **Architecture, quantification & moteur `SMLABB` :** Poids `35,93M` `Q4_0` (`19,31 Mio`, `~20,44 Mio` RAM `< 22 Mio`), `144` instructions `smlabb`/`smlabt` + `37` `smlal` sans spill, `forward_batch2`, alignement 32 octets, décodeur spéculatif STEM `16 Ko` et contrôles natifs `v2.1`.
-> - Les mesures précédentes sur CX CAS (`20,59 MMAC/s`, `~0,93–1,66 tok/s`) ont été réalisées avec **l'overclocking Nover 3 actif (~220–240 MHz)** et non à 132 MHz d'origine.
+> **Nouveautés `v2.3` (`ui.h`, `ui.c`, `cas_bridge.c`, `nAI_CAS.lua`, `main.c`, `Makefile` — `nspire_llm.tns` / `nspire_llm.luax.tns` `318 620` o, `nAI_CAS.tns` `1 877` o, ELF `576 900` o : `text=293 660`, `data=16 484`, `bss=266 756`) :**
+> - **Thème Graphite + Instrument Teal (`unslop` par `@heydamir`, CC BY 4.0) :** Remplace les anciennes bulles multicolores par une rampe neutre **Graphite** (`#0F0F10` chrome `0x0862`, `#141415` fond `0x10A2`, `#19191B` carte `0x18C3`, `#232325` élevé `0x2104`, `#272729` filet `0x2125`) et **un seul accent Instrument Teal** (`0x2EB7` / fond doux `0x1124`) sur une grille stricte de **4 px** (`24 px` barre haute, `24 px` barre de saisie).
+> - **Barre d'onglets persistante (`Chat | Plot | Notes | Tools`) :** Navigue entre les 4 vues depuis n'importe où avec **`Ctrl+Gauche`/`Ctrl+Droite`** ou **`Ctrl+1`..`Ctrl+4`** (icônes 9×8 nettes, télémétrie monospace discrète `EN 37M EXPORTED` / `0.83 t/s` et verrou de relâchement sans fuite de chiffres).
+> - **Flux cahier sans bordures & police proportionnelle (`ui.c`) :** Cellules façon Jupyter/Scratchpad (`In[n]` / `Out[n]`, rail gauche 2 px, séparateurs fins), **texte proportionnel** avec invites en gras (calculé directement sur `FONT5X7`/`FONT_EXT` sans table supplémentaire) et chasse fixe réservée aux maths, pilules `<calc>`/`<cas>`, tiroirs `VAR` et **touches keycaps** (`VAR`, `DOC`, `D`, `ESC`).
+> - **Pont CAS natif TI-OS (`nAI_CAS.tns` + double mode `nspire_llm.luax.tns`) :** Lanceur optionnel ScriptApp Ndless `luaext` (`platform.apilevel = '2.4'`) qui délègue les requêtes `<cas>` au vrai moteur CAS de l'OS TI-Nspire (`math.evalStr` + `cas_translate_to_ti_syntax()` pour `∫`/`𝑑`/`π`/`∞`), tout en gardant **100 % de l'inférence LLM, de la tokenisation et du rendu RGB565 en pur C ARM** sans aucune perte de vitesse (`1,21 tok/s` décodage, `1,53 tok/s` prefill). `nspire_llm.luax.tns` s'exécute aussi directement en autonome.
+> - **Relance explicite par clic (`@Out[k]`) :** Chaque question démarre par défaut sur un contexte propre de `256` tokens (zéro pollution silencieuse). Utilise `Haut`/`Bas` pour cibler une réponse précédente (`CLICK:REPLY`) et `Clic` (ou clic central touchpad) pour l'épingler en relance unique (`@Out[k]`, `ESC` pour annuler, réinitialisation automatique après 1 question).
+> - **Optimisations ARM926EJ-S pur C & garde-fous :** Chemin rapide `fp16_to_q24()` sans branchement, **LUTs L1 `4 Ko` `sigmoid` + `2 Ko` `exp(-x)`**, produit scalaire d'attention `Q·K` entier déroulé 4×, décodage spéculatif N-gramme dynamique sur invite + réponse (**`spec_hits` `76` → `127`, +67 %** sur 12 invites EN/FR avec parité gloutonne bit à bit 12/12), **`220` `smlabb`/`smlabt` + `47` `smlal`**, garde-fous `[calc limit]` et répétitions (`[loop stopped]`), et récupération `[incomplete tag]`.
+> - **CAS C embarqué, Plot, Notes & Tools :** Intégrales de rapports trigo/sec/csc/puissances (`sin(x)^2/cos(x)`, `1/cos(x)`, `sin(x)^2`, etc.), correction de l'annulation float64 de `limit()` (`limit((1-cos(x))/x^2, x, 0) = 0.5`), réparation automatique des parenthèses `<cas>`. **Plot** ajoute graduations numériques, courbe 2 px teal, `f'(x)` en pointillés (`D`) et pied keycaps ; **Notes** affiche `nAI_notes.txt.tns` ; **Tools** aligne 8 actions (`=`, `cas`, `dec`, `/bench`, `^S`, `/load`, `TAB`, `DOC`).
 
-## Vérification automatisée `v2.2` et parité runtime EN/FR
+## Vérification matérielle et automatisée `v2.3`
 
-Compilé avec `-Wall -Wextra` et validé via `test_v22_host.c` sur les modèles `v2.1` `NSQ4` EN et FR :
+**`/bench` réel sur TI-Nspire CX II-T CAS (`35,93M` `Q4_0` `19,3M`) :**
+- **Autonome (`nspire_llm.tns`, `RAM preload`) :** `prefill=13854ms (21t, 1,52 tok/s)`, `decode=26375ms (32t, 1,21 tok/s)`, `matmul 80% / attn 10% / misc 10%`, `spec=5`, `free>=4096KB`.
+- **Pont CAS Lua (`nAI_CAS.tns` + `nspire_llm.luax.tns`, `RAM per-tensor`) :** `prefill=13728ms (21t, 1,53 tok/s)`, `decode=26381ms (32t, 1,21 tok/s)`, `spec=5`, `free>=4096KB`.
+- **Tests matériels :** `cas limit((1-cos(x))/x^2,x,0)` → `[ 0.5 > ]`, `cas integrate(sin(x^2/cos(x)),x)` → rejet propre (non élémentaire), bascule `TAB` EN↔FR + `derivee de sin(x^2/cos(x))` réparée et exacte, et `integral of x*sin(x)` → `plot its derivative` → courbe teal `y = x*sin(x)` avec `CLICK:REPLY`.
 
-- **Tests d'intégration symbolique :** `integrate(x*sin(x), x) -> -x*cos(x) + sin(x)`, `integrate(x*exp(2*x), x) -> (2*x - 1)*exp(2*x)/4`, `integrate(x*cos(x), x) -> x*sin(x) + cos(x)`, `integrate(1/(x^2 + 4), x) -> atan(x/2)/2`, `integrate(sin(3*x + 1), x) -> -cos(3*x + 1)/3`, `integrate(sqrt(x), x) -> 2*x^(3/2)/3`, `integrate(x*ln(x), x) -> x^2*(2*ln(x) - 1)/4`, `integrate(x*sin(x), x, 0, pi) -> 3.14159`.
-- **Traceur plein écran `<plot>` & export `Ctrl+S` :** Coordonnées `(x, y)` exactes, détection de racine par dichotomie (`x^2 - 4` en `x = 2`), zoom `2x`/`0,5x`, raccourci `UI_ACT_EXPORT`, dossier `argv[0]`, conteneur PKZIP/CRC32 `nAI_notes.tns` (`Document.xml` + `Problem1.xml`, `unzip -t` OK) + `nAI_notes.txt.tns`, et `"integral of x*sin(x)"` → `"plot its derivative"` (`x*sin(x)`).
-- **Fenêtre glissante 2 tours + parité `NSQ4` EN/FR :** Ancre de `38` tokens (EN) / `33` tokens (FR) `<= 64`, `>= 192` tokens disponibles, reset complet `DOC`, alignement `[ALIGN OK]` sur 32 octets et parité gloutonne 100 % bit à bit avec `forward()`.
+**Tests hôte automatisés (`-Wall -Wextra -Werror`, `test_v23_host.c` + `host_test_ui_v21.c`) :**
+- **UI cahier, onglets & rendu proportionnel :** `'iiiiii'` (`x=72`) < `'mmmmmm'` (`x=84`), splash, 4 onglets (`Chat`, `Plot`, `Notes`, `Tools`), `Ctrl+Gauche`/`Ctrl+Droite` & `Ctrl+1..4` sans fuite de chiffres, lanceur Tools (`cas ` + `UI_ACT_BENCH`), épingle `@Out[k]`, et `host_test_ui_v21` (`pix0=14296, max_scroll=428, menu_sel=3`).
+- **CAS, conversions, export & parité modèle :** `22/22` tests CAS + `10/10` dérivées trigo, traduction syntaxe TI-CAS, `7/7` conversions de bases, `g_app_dir` déplaçable, dérivée `D` + panoramique `±25%`, PKZIP `nAI_notes.tns` + `nAI_notes.txt.tns` + CRC32 `nAI_session.bin.tns`, `[ALIGN OK]` 32 octets, et **parité gloutonne 12/12 bit à bit EN & FR `NSQ4`**.
 
-Exemples sur la calculatrice (`v2.2`)
+Exemples sur la calculatrice (`v2.3`)
 
 Dans l'interface native `320x240`, les blocs `<calc>expr</calc>` s'affichent en pilules orange (`[ result > ]`), `<cas>expr</cas>` en pilules cyan (`[ result > ]`), `<plot>expr</plot>` trace un graphique intégré, et `VAR` ouvre le tiroir de détail (`C:` / `CAS:`) :
 
@@ -77,7 +79,7 @@ Calcul direct (0 ms) : [ 300 > ]
 
 Contenu du dépôt
 
-`nspire-llm/` — Le moteur d'inférence pur C `Q4_0` (`NSQ4`) + `Q8_0` (`NSQ8`) (`main.c`), le pont CAS hybride TI-OS + intégrateur symbolique LIATE (`cas_bridge.c`, `cas_bridge.h`), l'interface graphique native `320x240` RGB565 avec traceur plein écran `<plot>` (`ui.c`, `ui.h`), les tests unitaires hôte (`test_v22_host.c`) et `Makefile` supportant `CX2=1` et `CX2=0`
+`nspire-llm/` — Le moteur d'inférence pur C `Q4_0` (`NSQ4`) + `Q8_0` (`NSQ8`) (`main.c`), le pont CAS hybride TI-OS + intégrateur symbolique LIATE/trigo (`cas_bridge.c`, `cas_bridge.h`), le lanceur ScriptApp Ndless `luaext` optionnel (`nAI_CAS.lua`), l'interface graphique native `320x240` RGB565 Graphite Notebook avec traceur plein écran `<plot>` (`ui.c`, `ui.h`), les tests unitaires hôte (`test_v23_host.c`) et `Makefile` supportant `CX2=1` et `CX2=0`
 
 `nspire-bench/` — Un petit benchmark en C utilisé pour mesurer la limite RAM contiguë (`malloc` + checksum) et la vitesse brute `INT8` `SMLABB` de la calculatrice (`nspire-bench/bench.c`)
 
@@ -85,29 +87,34 @@ Contenu du dépôt
 
 `trainer/` — Scripts Python d'entraînement et d'export (`trainer/v20/` contient l'architecture `v2.0` `35,93M` `model_v2.py`, le pré-entraînement WSD `train_wsd_v2.py`, les scripts SFT STE-QAT EN/FR renforcés OOD `sft_v2_en.py` / `sft_v2_fr.py` et l'exportateur `Q4_0` `export_v20.py` ; les scripts `trainer/v12/` et `trainer/` historiques sont conservés)
 
-Installation et utilisation (archive précompilée — `v2.2`)
+Installation et utilisation (archive précompilée — `v2.3`)
 
-- **Anglais `v2.2` (`nspire-llm-v2.2-en.zip`, `18,06 Mio` / `18 941 370` o)**, **Français `v2.2` (`nspire-llm-v2.2-fr.zip`, `18,04 Mio` / `18 919 364` o)** et **Pack bilingue EN+FR `v2.2` (`nspire-llm-v2.2-en-fr.zip`, `35,93 Mio` / `37 680 138` o, dossier `nspire-llm/` prêt à copier)** contiennent l'exécutable `v2.2` `nspire_llm.tns` (`261 336` o), `bench.tns` (`88 124` o) et nos poids `v2.1` `Q4_0` `model_q4.bin.tns` (`20 252 716` o / `19,31 Mio`) + `tokenizer.bin.tns`.
-- Déjà sur `v2.1` ? Remplace simplement `/documents/nspire-llm/nspire_llm.tns` par **`nspire_llm_v2.2.tns`** (tes poids `model_q4.bin.tns` restent 100 % compatibles).
+- **Anglais `v2.3` (`nspire-llm-v2.3-en.zip`, `18,26 Mio` / `19 143 236` o)**, **Français `v2.3` (`nspire-llm-v2.3-fr.zip`, `18,24 Mio` / `19 121 230` o)** et **Pack bilingue EN+FR `v2.3` (`nspire-llm-v2.3-en-fr.zip`, `36,13 Mio` / `37 882 048` o, dossier `nspire-llm/` prêt à copier / TI-Planet)** contiennent `nspire_llm.tns` (`318 620` o), `nspire_llm.luax.tns` double mode (`318 620` o), `nAI_CAS.tns` (`1 877` o), `bench.tns` (`88 124` o) et nos poids `v2.1` `Q4_0` `model_q4.bin.tns` (`20 252 716` o / `19,31 Mio`) + `tokenizer.bin.tns`.
+- Déjà sur `v2.1`/`v2.2` ? Remplace simplement les exécutables `.tns` par `nspire_llm.tns`, `nspire_llm.luax.tns` et `nAI_CAS.tns` (tes poids `model_q4.bin.tns` et `tokenizer.bin.tns` restent 100 % compatibles).
+- **Lancement :** Ouvre **`nAI_CAS.tns`** pour le vrai moteur CAS natif de l'OS TI-Nspire (nécessite `nspire_llm.luax.tns` dans le même dossier ; `nspire_llm.luax.tns` tourne aussi directement en autonome sans dupliquer `nspire_llm.tns`), ou ouvre **`nspire_llm.tns`** directement.
 
 1. Assure-toi que Ndless est installé et actif sur ta TI-Nspire CX / CX II CAS.
-2. Télécharge **`nspire-llm-v2.2-en-fr.zip`** (les deux langues prêtes dans `nspire-llm/`), ou **`nspire-llm-v2.2-en.zip`** / **`nspire-llm-v2.2-fr.zip`** depuis la page Releases et décompresse l'archive sur ton ordinateur.
+2. Télécharge **`nspire-llm-v2.3-en-fr.zip`** (les deux langues prêtes dans `nspire-llm/`), ou **`nspire-llm-v2.3-en.zip`** / **`nspire-llm-v2.3-fr.zip`** depuis la page Releases et décompresse l'archive sur ton ordinateur.
 3. Choisis l'installation **monolingue** (à la racine) ou **bilingue côte à côte** (`en/` + `fr/`) dans `/documents/nspire-llm/` (via TI-Nspire Computer Link, nLink ou TILP) :
 
-Option A — Une seule langue (les 4 fichiers à la racine) :
+Option A — Une seule langue (fichiers à la racine) :
 ```text
 /documents/nspire-llm/
+├── nAI_CAS.tns          # lanceur Lua CAS optionnel (appelle nspire_llm.luax.tns)
+├── nspire_llm.luax.tns  # binaire double mode (via nAI_CAS.tns ou autonome)
 ├── nspire_llm.tns
 ├── bench.tns
 ├── model_q4.bin.tns
 └── tokenizer.bin.tns
 ```
 
-*(Note : supprime ou vide les anciens sous-dossiers `en/` ou `fr/` si tu places la `v2.1` à la racine, car `nspire_llm.tns` vérifie `en/` et `fr/` avant la racine.)*
+*(Note : supprime ou vide les anciens sous-dossiers `en/` ou `fr/` si tu places les poids à la racine, car `nspire_llm.tns` vérifie `en/` et `fr/` avant la racine. Tu peux aussi omettre `nspire_llm.tns` et lancer `nspire_llm.luax.tns` directement pour éviter de stocker deux copies du binaire.)*
 
 Option B — Anglais + Français côte à côte (pour basculer avec `TAB` / `/lang`) :
 ```text
 /documents/nspire-llm/
+├── nAI_CAS.tns
+├── nspire_llm.luax.tns
 ├── nspire_llm.tns
 ├── bench.tns
 ├── en/
@@ -118,17 +125,27 @@ Option B — Anglais + Français côte à côte (pour basculer avec `TAB` / `/la
     └── tokenizer.bin.tns
 ```
 
-4. Ouvre `/documents/nspire-llm/nspire_llm.tns` sur ta calculatrice (choisis `[1] English` ou `[2] Francais` si les deux packs sont présents) et pose tes questions de maths, physique, chimie, électronique, CAS, tracés de courbes ou réseaux !
+4. Ouvre `/documents/nspire-llm/nAI_CAS.tns` (pour le CAS natif TI-OS) ou `nspire_llm.tns` sur ta calculatrice (choisis `[1] English` ou `[2] Francais` si les deux packs sont présents) et pose tes questions de maths, physique, chimie, électronique, CAS, tracés de courbes ou réseaux !
 
-Commandes et contrôles UI `v2.2` dans l'application
+Commandes et contrôles UI `v2.3` dans l'application
+
+`Ctrl+Gauche` / `Ctrl+Droite` ou `Ctrl+1..4` — Changer d'onglet persistant (`Chat | Plot | Notes | Tools`) depuis n'importe où
+
+`Haut` / `Bas` + `Clic` (onglet Chat) — Parcourir et cibler une réponse précédente (`CLICK:REPLY`) ; appuie sur `Clic` / clic central touchpad pour l'épingler en relance unique (`@Out[k]`, `ESC` annule, auto-effacement après 1 question)
 
 `= <expr>` ou `/calc <expr>` — Évaluation scientifique directe instantanée en `0 ms` (`+ - * / ^`, trigo, `sqrt`, `ln`, `pi`, `e`)
 
-`= cas <expr>` ou `cas <expr>` — Évaluation CAS symbolique instantanée (`solve()`, `diff()`, `integrate()`, intégration par parties LIATE, `factor()`, `expand()`, `abs()`, `angle()`, complexes) avec pilule cyan et entrée `CAS:`
+`bin` / `hex` / `dec` / `oct` — Conversions de bases exactes en `0 ms` (ex. `bin 45`, `dec 0b101101`, `hex 255`)
 
-`= plot <expr[, xmin, xmax]>` ou `plot <expr>` — Tracer une courbe RGB565 150×76 directement dans une bulle (`[-10, 10]` par défaut, asymptotes écrêtées)
+`/bench` — Lancer le profileur matériel SP804 en direct (`tok/s` prefill/décodage, `spec`, % `matmul`/`attn`/`misc`, tas libre)
 
-`Entrée` / Clic Touchpad (champ vide avec courbe visible) — Ouvrir la **visionneuse `<plot>` plein écran `320x240`** (`Gauche`/`Droite` ou glissement horizontal = curseur traceur + détection `[ZERO x=...]`, `+`/`-` ou `Haut`/`Bas` = zoom `2x`/`0,5x`, `TAB` = grille/bornes, `ESC` = retour)
+`/load` — Recharger la session binaire sauvegardée avec CRC32 (`nAI_session.bin.tns`)
+
+`= cas <expr>` ou `cas <expr>` — Évaluation CAS symbolique instantanée (passe par `math.evalStr` de l'OS TI-Nspire via `nAI_CAS.tns`, avec repli CAS C embarqué pour `solve()`, `diff()`, `integrate()`, intégrales LIATE/rapports trigo, `limit()`, `factor()`, `expand()`, `abs()`, `angle()`, complexes)
+
+`= plot <expr[, xmin, xmax]>` ou `plot <expr>` — Tracer une courbe teal avec graduations numériques (`[-10, 10]` par défaut, asymptotes écrêtées) ; appuie sur **`D`** dans `Plot` pour afficher la dérivée `f'(x)` en pointillés
+
+`Entrée` / Clic Touchpad (champ vide avec courbe visible) — Ouvrir la **visionneuse `<plot>` plein écran `320x240`** (`Gauche`/`Droite` ou glissement horizontal = curseur traceur + détection `[ZERO x=...]`, `+`/`-` ou `Haut`/`Bas` = zoom `2x`/`0,5x`, `D` = dérivée `f'(x)`, `TAB` = grille/bornes, `ESC` = retour)
 
 `Ctrl+S` (ou `/export`) — Exporter toute la session, les preuves `<calc>`/`<cas>` et les courbes dans le dossier de lancement (via `argv[0]`, repli `/documents/`) au format `nAI_notes.tns` (document Notes PKZIP/XML valide) et `nAI_notes.txt.tns` avec bannière de confirmation
 
@@ -158,13 +175,13 @@ Glissement Touchpad — Glisser le doigt verticalement sur le pavé tactile capa
 
 Appuyer sur `ESC` pendant la génération pour l'interrompre immédiatement (la vitesse `tok/s` en direct, l'empreinte `RAM 19.3M` et le badge `EN 37M` / `FR 37M` s'affichent dans la barre supérieure)
 
-Limites connues et bonnes pratiques (`v2.0`)
+Limites connues et bonnes pratiques (`v2.3`)
 
-La `v2.0` (`35,93M` `Q4_0` STE-QAT) a résolu les principales limites OOD de la `v1.2` — langage familier/sans accents (`5v 500ma`), problèmes chaînés en 2 ou 3 étapes, constantes physiques et cas limites `R = 0` / `sqrt(-n)` — atteignant **`25/26` (EN)** et **`22/23` (FR)** sur nos tests hors-distribution. Garde ces dernières limites en tête :
+La `v2.0`/`v2.1` (`35,93M` `Q4_0` STE-QAT) a résolu les principales limites OOD de la `v1.2` — langage familier/sans accents (`5v 500ma`), problèmes chaînés en 2 ou 3 étapes, constantes physiques et cas limites `R = 0` / `sqrt(-n)` — atteignant **`25/26` (EN)** et **`22/23` (FR)** sur nos tests hors-distribution. Garde ces dernières limites en tête (confirmées lors de notre test de stress `v2.3`) :
 
-- **Conversions binaires/radices multi-bits :** Avec un vocabulaire BPE de `4 096` tokens, les longues chaînes de chiffres binaires ou hexadécimaux (comme convertir `101101` en décimal) peuvent être découpées en morceaux et dévier de `+/-1` à `3` (`46` ou `42` au lieu de `45`). Utilise `= <expr>` (ex. `= 32+8+4+1`) ou le convertisseur de base natif de l'OS TI-Nspire pour les conversions exactes.
-- **Pas un CAS symbolique généraliste :** Idéal pour les explications STEM, les dérivées/intégrales usuelles, les conversions SI et les formules numériques chaînées — mais inadapté aux intégrales symboliques complexes, à l'algèbre matricielle symbolique ou à l'analyse complexe.
-- **Contrôles de sécurité intégrés :** `ESC` stoppe la génération instantanément ; un **garde-fou contre les boucles `<calc>` imbriquées** interrompt automatiquement les répétitions dégénérées (`[loop stopped]`) ; et le préfixe `= <expr>` (ou `/calc <expr>`) exécute le calcul natif en C sans solliciter le réseau de neurones.
+- **Conversions binaires/radices multi-bits :** Avec un vocabulaire BPE de `4 096` tokens, le modèle neuronal seul peut dévier de `+/-1` à `3` sur les chaînes binaires ou hexadécimales. En `v2.3`, utilise le raccourci instantané **`0 ms` `bin`/`hex`/`dec`/`oct`** (ex. `dec 0b101101` → `45`) ou `= <expr>` pour un calcul exact.
+- **Intégrales non élémentaires & problèmes complexes :** Des expressions comme `integrate(sin(x^2/cos(x)), x)` n'ont pas de primitive élémentaire (le CAS TI-OS et le CAS C embarqué les rejettent proprement ; l'intégration numérique définie fonctionne). Sur les dérivées/intégrales imbriquées ou problèmes multi-contraintes jamais vus, le modèle `35,93M` peut encore omettre une parenthèse — lance **`nAI_CAS.tns`** et utilise `cas ...` / `= ...` pour un résultat exact instantané.
+- **Contrôles de sécurité intégrés :** `ESC` stoppe la génération immédiatement ; les garde-fous `[calc limit]` et anti-répétition interrompent automatiquement les boucles dégénérées (`[loop stopped]`) ; les balises inachevées sont résolues ou marquées `[incomplete tag]` ; et `= <expr>` / `cas <expr>` contournent complètement le réseau de neurones.
 
 Compiler le projet soi-même
 
@@ -206,11 +223,11 @@ Prochaines étapes
 
 [x] Publier **`v2.1`** (réinitialisation du cache KV sur `256` tokens par question + pont CAS symbolique `<cas>` + traceur `<plot>` 150×76 intégré + 26 glyphes 5×7 math & français + 4 palettes `π` / `trig` / `Ctrl+=` / `Livre` + glissement capacitif Touchpad + `<cas>` & `<plot>` autonomes via SFT `Q4_0` STE-QAT EN/FR sur `280K` paires + optimisations ARM926EJ-S : noyaux 16 bits `SMLABB`/`SMLABT` sans spill, réutilisation batch-2, alignement L1 32 o, `-O3`/`-Os` et décodeur spéculatif STEM `16 Ko` à parité gloutonne bit à bit)
 
-[x] Publier la mise à jour pur C **`v2.2`** (intégrateur symbolique LIATE/arctan/défini + pont CAS TI-OS `string()` + visionneuse `<plot>` plein écran `320x240` avec traceur/racines/zoom + export `Ctrl+S` `.txt.tns` + fenêtre glissante 2 tours `<= 64` tokens, validée via `test_v22_host.c` sur nos poids `v2.1` `NSQ4` EN & FR)
+[x] Publier la mise à jour pur C **`v2.2`** (intégrateur symbolique LIATE/arctan/défini + pont CAS TI-OS `string()` + visionneuse `<plot>` plein écran `320x240` avec traceur/racines/zoom + export `Ctrl+S` `.tns` ZIP + fenêtre glissante 2 tours `<= 64` tokens, validée via `test_v22_host.c` sur nos poids `v2.1` `NSQ4` EN & FR)
 
-[ ] Mesurer la vitesse réelle `tok/s` de la `v2.2` `35,93M` `Q4_0` directement sur la TI-Nspire CX II-T CAS physique
+[x] Publier **`v2.3`** Graphite + Instrument Teal Notebook UI (adaptée de `heydamir/unslop`, CC BY 4.0 : grille 4 px, onglets persistants `Chat | Plot | Notes | Tools` via `Ctrl+</>` et `Ctrl+1..4`, cellules `In[n]`/`Out[n]`, police proportionnelle, touches keycaps, graduations plot, `f'(x)` pointillé, lanceur Tools aligné), **pont CAS natif TI-OS Lua** (`nAI_CAS.tns` + double mode `nspire_llm.luax.tns`), épingle de relance explicite **`@Out[k]`**, et optimisations ARM926EJ-S pur C (LUTs `4 Ko` `sigmoid` + `2 Ko` `exp(-x)`, attention `Q·K` entière, spec draft N-gramme dynamique `+67 %`, vérifié sur CX II-T CAS à **`1,21 tok/s` décodage / `1,52–1,53 tok/s` prefill**)
 
-[ ] Explorer la mémoire multi-tours et des fenêtres de contexte plus longues dans la limite de `22 Mio`
+[ ] Explorer un ré-entraînement GPU `v3.0` (SFT multi-tours & quantification Group-64/Q3 pour `seq=512`)
 
 Licence
 

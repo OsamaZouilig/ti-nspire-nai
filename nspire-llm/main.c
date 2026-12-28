@@ -1,14 +1,14 @@
 /*
- * nAI v2.2 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
+ * nAI v2.3 — Quantized (Q4_0 / Q8_0) Transformer Inference Engine for TI-Nspire
  *
  * Architecture & Hardware Target:
  *   - Runs natively offline on TI-Nspire CX / CX II CAS (32-bit ARM926EJ-S,
  *     no hardware FPU, ~22–24 MB max contiguous malloc(), 32,768 Hz crystal timer).
  *   - Supports 4-bit Q4_0 ("NSQ4" v1: 18 B per 32-weight block = fp16 scale +
- *     16 packed nibbles) for ~35.93M-param v2.0–v2.2 models, plus full
+ *     16 packed nibbles) for ~35.93M-param v2.0–v2.3 models, plus full
  *     backwards compatibility with 8-bit Q8_0 ("NSQ8" v1) v1.2 models.
  *
- * v2.2 Speed & Runtime Capabilities:
+ * v2.3 Speed & Runtime Capabilities:
  *   1. 32-byte ARM926EJ-S cache-line alignment across all weight tensors,
  *      activations, quantized scratch vectors, KV caches, and RoPE tables, plus
  *      precomputed inv_sqrt_head and inv_dim constants at startup.
@@ -17,13 +17,16 @@
  *      weight-reuse kernels (matmul_q4_batch2 / forward_batch2).
  *   3. Exact-greedy STEM N-gram / suffix speculative decoding (~16 KB static
  *      draft table) + 2-token batched prompt prefill.
- *   4. Native TI-OS CAS hook + upgraded C symbolic integrator (LIATE by parts,
- *      arctan/sqrt, definite F(b)-F(a)), interactive 320x240 <plot> viewer,
- *      Ctrl+S session export, and 64-token sliding 2-turn KV context retention.
+ *   4. Relocatable argv[0] model loading, /bench hardware stage profiler,
+ *      deterministic base conversions (= bin/hex/dec/oct), algebraic CAS
+ *      simplifier + u-sub + limit() + 2x2 solve(), multi-curve <plot> with
+ *      D derivative overlay & pan, Ctrl+S binary session save/load (/load),
+ *      and full-screen /notes reader.
  */
 
 #if !defined(NSPIRE_HOST_TEST)
 #include <os.h>
+#include <lauxlib.h>
 #else
 #include <libndls.h>
 #include <time.h>
@@ -48,6 +51,9 @@
 #define LEGACY_TOKENIZER_PATH "/documents/nspire-llm/tokenizer.bin.tns"
 #define EXPORT_DOC_NAME       "nAI_notes.tns"
 #define EXPORT_TXT_NAME       "nAI_notes.txt.tns"
+#define EXPORT_SESSION_NAME   "nAI_session.bin.tns"
+#define SESSION_MAGIC         0x3353414Eu /* "NAS3" */
+#define SESSION_VERSION       1u
 #define ANCHOR_MAX_TOKENS     64
 
 static char g_app_dir[192] = "/documents/nspire-llm";
@@ -187,6 +193,28 @@ static void nspire_timer_stop(NspireTimer *t) {
     TIMER1_CTRL = t->saved_ctrl;
 #else
     (void)t;
+#endif
+}
+
+/* Optional per-stage profiler (zero overhead when g_prof_active == 0). */
+static int      g_prof_active = 0;
+static uint64_t g_prof_matmul_ticks = 0;
+static uint64_t g_prof_attn_ticks = 0;
+static uint64_t g_prof_misc_ticks = 0;
+
+static inline uint32_t nspire_prof_now(void) {
+#if !defined(NSPIRE_HOST_TEST)
+    return TIMER1_VALUE;
+#else
+    return (uint32_t)clock();
+#endif
+}
+
+static inline uint64_t nspire_prof_delta(uint32_t t0, uint32_t t1) {
+#if !defined(NSPIRE_HOST_TEST)
+    return (uint64_t)(t0 - t1); /* SP804 counts down */
+#else
+    return (uint64_t)(t1 - t0);
 #endif
 }
 
@@ -779,6 +807,84 @@ static int load_model(const char *path, Model *m) {
     return 1;
 }
 
+static float g_sigmoid_lut[1025] __attribute__((aligned(32)));
+static float g_exp_neg_lut[513]  __attribute__((aligned(32)));
+static int   g_fast_luts_ready = 0;
+
+static void init_fast_math_luts(void) {
+    if (g_fast_luts_ready) {
+        return;
+    }
+    for (int i = 0; i <= 1024; i++) {
+        float x = -8.0f + (float)i * (1.0f / 64.0f);
+        g_sigmoid_lut[i] = 1.0f / (1.0f + expf(-x));
+    }
+    for (int i = 0; i <= 512; i++) {
+        float u = (float)i * (1.0f / 32.0f);
+        g_exp_neg_lut[i] = expf(-u);
+    }
+    g_fast_luts_ready = 1;
+}
+
+static inline float fast_sigmoid_f32(float x) {
+    if (x <= -8.0f) return 0.0f;
+    if (x >= 8.0f)  return 1.0f;
+    float f = (x + 8.0f) * 64.0f;
+    int idx = (int)f;
+    float frac = f - (float)idx;
+    float y0 = g_sigmoid_lut[idx];
+    return y0 + frac * (g_sigmoid_lut[idx + 1] - y0);
+}
+
+static inline float fast_exp_neg_f32(float neg_x) {
+    float u = -neg_x;
+    if (u <= 0.0f)  return 1.0f;
+    if (u >= 16.0f) return 0.0f;
+    float f = u * 32.0f;
+    int idx = (int)f;
+    float frac = f - (float)idx;
+    float y0 = g_exp_neg_lut[idx];
+    return y0 + frac * (g_exp_neg_lut[idx + 1] - y0);
+}
+
+static inline float quantize_q_vec_i16(const float *q, int16_t *q16, int head_size) {
+    float q_max = 0.0f;
+    for (int i = 0; i < head_size; i++) {
+        float av = fabsf(q[i]);
+        if (av > q_max) q_max = av;
+    }
+    if (q_max == 0.0f) {
+        memset(q16, 0, (size_t)head_size * sizeof(int16_t));
+        return 0.0f;
+    }
+    float inv = 127.0f / q_max;
+    for (int i = 0; i < head_size; i++) {
+        float s = q[i] * inv;
+        int32_t qv = (s >= 0.0f) ? (int32_t)(s + 0.5f) : (int32_t)(s - 0.5f);
+        if (qv > 127) qv = 127;
+        if (qv < -127) qv = -127;
+        q16[i] = (int16_t)qv;
+    }
+    return q_max * (1.0f / 127.0f);
+}
+
+static inline int32_t dot_i16_i8_unrolled(const int16_t * __restrict q16,
+                                          const int8_t * __restrict k_t,
+                                          int head_size) {
+    int32_t acc = 0;
+    int i = 0;
+    for (; i + 3 < head_size; i += 4) {
+        acc += (int32_t)q16[i]     * (int32_t)k_t[i] +
+               (int32_t)q16[i + 1] * (int32_t)k_t[i + 1] +
+               (int32_t)q16[i + 2] * (int32_t)k_t[i + 2] +
+               (int32_t)q16[i + 3] * (int32_t)k_t[i + 3];
+    }
+    for (; i < head_size; i++) {
+        acc += (int32_t)q16[i] * (int32_t)k_t[i];
+    }
+    return acc;
+}
+
 static void free_run_state(RunState *s) {
     aligned32_free(s->x);
     aligned32_free(s->xb);
@@ -881,6 +987,7 @@ static int alloc_run_state(RunState *s, const Q8Header *p) {
 
     s->inv_sqrt_head = 1.0f / sqrtf((float)head_size);
     s->inv_dim       = 1.0f / (float)dim;
+    init_fast_math_luts();
 
     /* Precompute RoPE cos/sin lookup tables once at startup. */
     int half = head_size / 2;
@@ -960,17 +1067,21 @@ static float fp16_to_f32(uint16_t h) {
  * inside matmul_q4's inner block-scale loop on ARM926EJ-S.
  */
 static inline int32_t fp16_to_q24(uint16_t h) {
+    uint32_t exp = (uint32_t)h >> 10;
+    if (__builtin_expect((exp - 1u) < 21u, 1)) {
+        return (int32_t)((1024u | ((uint32_t)h & 0x3FFu)) << (exp - 1u));
+    }
     uint32_t mag = (uint32_t)(h & 0x7FFFu);
     if (mag == 0u) {
         return 0;
     }
-    uint32_t exp = mag >> 10;
+    uint32_t e = mag >> 10;
     uint32_t mant = mag & 0x3FFu;
     int32_t q24;
-    if (exp == 0u) {
+    if (e == 0u) {
         q24 = (int32_t)mant;
-    } else if (exp <= 21u) {
-        q24 = (int32_t)((1024u | mant) << (exp - 1u));
+    } else if (e <= 21u) {
+        q24 = (int32_t)((1024u | mant) << (e - 1u));
     } else {
         q24 = 0x7FFFFFFF;
     }
@@ -1571,7 +1682,7 @@ static void softmax(float *x, int size) {
     }
     float sum = 0.0f;
     for (int i = 0; i < size; i++) {
-        x[i] = expf(x[i] - max_val);
+        x[i] = fast_exp_neg_f32(x[i] - max_val);
         sum += x[i];
     }
     float inv_sum = 1.0f / sum;
@@ -1615,10 +1726,13 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
     const float inv_dim = s->inv_dim;
 
     /* Embed input token directly from Q4 or Q8 embedding table. */
+    uint32_t pt0 = 0, pt1 = 0;
+    if (g_prof_active) pt0 = nspire_prof_now();
     dequantize_row(s->x, &m->token_emb, token, dim);
 
     const float *rope_cos = s->rope_cos + (size_t)pos * (size_t)half_head;
     const float *rope_sin = s->rope_sin + (size_t)pos * (size_t)half_head;
+    if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); }
 
     for (int l = 0; l < p->n_layers; l++) {
         LayerWeights *lw;
@@ -1632,13 +1746,16 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         }
 
         /* Attention RMSNorm */
+        if (g_prof_active) pt0 = nspire_prof_now();
         rmsnorm_scaled(s->xb, s->x, lw->rms_att, dim, inv_dim);
         quantize_vec_q8(s->xb, &s->xq, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
 
         /* Q, K, V projections */
         matmul_quant(s->q, &s->xq, &lw->wq, dim, dim);
         matmul_quant(s->k, &s->xq, &lw->wk, dim, kv_dim);
         matmul_quant(s->v, &s->xq, &lw->wv, dim, kv_dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
 
         /* RoPE rotation using precomputed cos/sin lookup table */
         for (int i = 0; i < dim; i += 2) {
@@ -1662,21 +1779,33 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         quantize_kv_vec(s->k, s->key_cache + pos_cache_off, &s->key_scales[scale_idx], kv_dim);
         quantize_kv_vec(s->v, s->value_cache + pos_cache_off, &s->value_scales[scale_idx], kv_dim);
 
-        /* Multi-head attention across 0..pos */
+        /* Multi-head attention across 0..pos (integer Q.K dot product when head_size <= 128) */
         for (int h = 0; h < p->n_heads; h++) {
             float *q = s->q + h * head_size;
             float *att = s->att + h * p->seq_len;
             int kv_head_off = (h / kv_mul) * head_size;
 
-            for (int t = 0; t <= pos; t++) {
-                const int8_t *k_t = s->key_cache + layer_cache_off +
-                                    (size_t)t * (size_t)kv_dim + kv_head_off;
-                float k_scale = s->key_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
-                float score = 0.0f;
-                for (int i = 0; i < head_size; i++) {
-                    score += q[i] * (float)k_t[i];
+            if (head_size <= 128) {
+                int16_t q16[128];
+                float q_scale_f = quantize_q_vec_i16(q, q16, head_size) * inv_sqrt_head;
+                for (int t = 0; t <= pos; t++) {
+                    const int8_t *k_t = s->key_cache + layer_cache_off +
+                                        (size_t)t * (size_t)kv_dim + kv_head_off;
+                    float k_scale = s->key_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
+                    int32_t acc = dot_i16_i8_unrolled(q16, k_t, head_size);
+                    att[t] = (float)acc * (q_scale_f * k_scale);
                 }
-                att[t] = score * (k_scale * inv_sqrt_head);
+            } else {
+                for (int t = 0; t <= pos; t++) {
+                    const int8_t *k_t = s->key_cache + layer_cache_off +
+                                        (size_t)t * (size_t)kv_dim + kv_head_off;
+                    float k_scale = s->key_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
+                    float score = 0.0f;
+                    for (int i = 0; i < head_size; i++) {
+                        score += q[i] * (float)k_t[i];
+                    }
+                    att[t] = score * (k_scale * inv_sqrt_head);
+                }
             }
 
             softmax(att, pos + 1);
@@ -1695,8 +1824,11 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         }
 
         /* Output projection & residual connection */
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_attn_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         quantize_vec_q8(s->xb, &s->xq, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         matmul_quant(s->xb2, &s->xq, &lw->wo, dim, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         for (int i = 0; i < dim; i++) {
             s->x[i] += s->xb2[i];
         }
@@ -1704,27 +1836,35 @@ static float *forward(Model *m, RunState *s, int token, int pos) {
         /* FFN RMSNorm */
         rmsnorm_scaled(s->xb, s->x, lw->rms_ffn, dim, inv_dim);
         quantize_vec_q8(s->xb, &s->xq, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
 
         /* SwiGLU FFN: w2(silu(w1(x)) * w3(x)) */
         matmul_quant(s->hb,  &s->xq, &lw->w1, dim, hidden_dim);
         matmul_quant(s->hb2, &s->xq, &lw->w3, dim, hidden_dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         for (int i = 0; i < hidden_dim; i++) {
             float val = s->hb[i];
-            val *= (1.0f / (1.0f + expf(-val)));
+            val *= fast_sigmoid_f32(val);
             s->hb[i] = val * s->hb2[i];
         }
 
         quantize_vec_q8(s->hb, &s->xq, hidden_dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         matmul_quant(s->xb, &s->xq, &lw->w2, hidden_dim, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         for (int i = 0; i < dim; i++) {
             s->x[i] += s->xb[i];
         }
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); }
     }
 
     /* Final RMSNorm & classifier logits */
+    if (g_prof_active) pt0 = nspire_prof_now();
     rmsnorm_scaled(s->x, s->x, m->rms_final, dim, inv_dim);
     quantize_vec_q8(s->x, &s->xq, dim);
+    if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
     matmul_quant(s->logits, &s->xq, m->wcls, dim, p->vocab_size);
+    if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); }
     return s->logits;
 }
 
@@ -1745,6 +1885,8 @@ static void forward_batch2(Model *m, RunState *s, int tok0, int tok1, int pos) {
     const float inv_sqrt_head = s->inv_sqrt_head;
     const float inv_dim = s->inv_dim;
 
+    uint32_t pt0 = 0, pt1 = 0;
+    if (g_prof_active) pt0 = nspire_prof_now();
     dequantize_row(s->x,  &m->token_emb, tok0, dim);
     dequantize_row(s->x2, &m->token_emb, tok1, dim);
 
@@ -1752,6 +1894,7 @@ static void forward_batch2(Model *m, RunState *s, int tok0, int tok1, int pos) {
     const float *rope_sin0 = s->rope_sin + (size_t)pos * (size_t)half_head;
     const float *rope_cos1 = rope_cos0 + (size_t)half_head;
     const float *rope_sin1 = rope_sin0 + (size_t)half_head;
+    if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); }
 
     for (int l = 0; l < p->n_layers; l++) {
         LayerWeights *lw;
@@ -1764,14 +1907,17 @@ static void forward_batch2(Model *m, RunState *s, int tok0, int tok1, int pos) {
             lw = &m->layers[l];
         }
 
+        if (g_prof_active) pt0 = nspire_prof_now();
         rmsnorm_scaled(s->xb,    s->x,  lw->rms_att, dim, inv_dim);
         rmsnorm_scaled(s->xb_b2, s->x2, lw->rms_att, dim, inv_dim);
         quantize_vec_q8(s->xb,    &s->xq,  dim);
         quantize_vec_q8(s->xb_b2, &s->xq2, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
 
         matmul_quant_batch2(s->q, s->q2, &s->xq, &s->xq2, &lw->wq, dim, dim);
         matmul_quant_batch2(s->k, s->k2, &s->xq, &s->xq2, &lw->wk, dim, kv_dim);
         matmul_quant_batch2(s->v, s->v2, &s->xq, &s->xq2, &lw->wv, dim, kv_dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
 
         for (int i = 0; i < dim; i += 2) {
             int head_dim = (i % head_size) >> 1;
@@ -1810,29 +1956,50 @@ static void forward_batch2(Model *m, RunState *s, int tok0, int tok1, int pos) {
             float *att1 = s->att2 + h * p->seq_len;
             int kv_head_off = (h / kv_mul) * head_size;
 
-            for (int t = 0; t <= pos; t++) {
-                const int8_t *k_t = s->key_cache + layer_cache_off +
-                                    (size_t)t * (size_t)kv_dim + kv_head_off;
-                float k_scale = s->key_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
-                float factor = k_scale * inv_sqrt_head;
-                float sc0 = 0.0f;
-                float sc1 = 0.0f;
-                for (int i = 0; i < head_size; i++) {
-                    float kv = (float)k_t[i];
-                    sc0 += q0[i] * kv;
-                    sc1 += q1[i] * kv;
+            if (head_size <= 128) {
+                int16_t q0_16[128], q1_16[128];
+                float q0_sf = quantize_q_vec_i16(q0, q0_16, head_size) * inv_sqrt_head;
+                float q1_sf = quantize_q_vec_i16(q1, q1_16, head_size) * inv_sqrt_head;
+                for (int t = 0; t <= pos; t++) {
+                    const int8_t *k_t = s->key_cache + layer_cache_off +
+                                        (size_t)t * (size_t)kv_dim + kv_head_off;
+                    float k_scale = s->key_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
+                    int32_t sc0 = dot_i16_i8_unrolled(q0_16, k_t, head_size);
+                    int32_t sc1 = dot_i16_i8_unrolled(q1_16, k_t, head_size);
+                    att0[t] = (float)sc0 * (q0_sf * k_scale);
+                    att1[t] = (float)sc1 * (q1_sf * k_scale);
                 }
-                att0[t] = sc0 * factor;
-                att1[t] = sc1 * factor;
-            }
-            {
-                const int8_t *k_t = s->key_cache + pos1_cache_off + kv_head_off;
-                float k_scale = s->key_scales[scale1_idx];
-                float sc1 = 0.0f;
-                for (int i = 0; i < head_size; i++) {
-                    sc1 += q1[i] * (float)k_t[i];
+                {
+                    const int8_t *k_t = s->key_cache + pos1_cache_off + kv_head_off;
+                    float k_scale = s->key_scales[scale1_idx];
+                    int32_t sc1 = dot_i16_i8_unrolled(q1_16, k_t, head_size);
+                    att1[pos + 1] = (float)sc1 * (q1_sf * k_scale);
                 }
-                att1[pos + 1] = sc1 * (k_scale * inv_sqrt_head);
+            } else {
+                for (int t = 0; t <= pos; t++) {
+                    const int8_t *k_t = s->key_cache + layer_cache_off +
+                                        (size_t)t * (size_t)kv_dim + kv_head_off;
+                    float k_scale = s->key_scales[(size_t)l * (size_t)p->seq_len + (size_t)t];
+                    float factor = k_scale * inv_sqrt_head;
+                    float sc0 = 0.0f;
+                    float sc1 = 0.0f;
+                    for (int i = 0; i < head_size; i++) {
+                        float kv = (float)k_t[i];
+                        sc0 += q0[i] * kv;
+                        sc1 += q1[i] * kv;
+                    }
+                    att0[t] = sc0 * factor;
+                    att1[t] = sc1 * factor;
+                }
+                {
+                    const int8_t *k_t = s->key_cache + pos1_cache_off + kv_head_off;
+                    float k_scale = s->key_scales[scale1_idx];
+                    float sc1 = 0.0f;
+                    for (int i = 0; i < head_size; i++) {
+                        sc1 += q1[i] * (float)k_t[i];
+                    }
+                    att1[pos + 1] = sc1 * (k_scale * inv_sqrt_head);
+                }
             }
 
             softmax(att0, pos + 1);
@@ -1864,9 +2031,12 @@ static void forward_batch2(Model *m, RunState *s, int tok0, int tok1, int pos) {
             }
         }
 
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_attn_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         quantize_vec_q8(s->xb,    &s->xq,  dim);
         quantize_vec_q8(s->xb_b2, &s->xq2, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         matmul_quant_batch2(s->xb2, s->xb2_b2, &s->xq, &s->xq2, &lw->wo, dim, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         for (int i = 0; i < dim; i++) {
             s->x[i]  += s->xb2[i];
             s->x2[i] += s->xb2_b2[i];
@@ -1876,33 +2046,41 @@ static void forward_batch2(Model *m, RunState *s, int tok0, int tok1, int pos) {
         rmsnorm_scaled(s->xb_b2, s->x2, lw->rms_ffn, dim, inv_dim);
         quantize_vec_q8(s->xb,    &s->xq,  dim);
         quantize_vec_q8(s->xb_b2, &s->xq2, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
 
         matmul_quant_batch2(s->hb,  s->hb_b2,  &s->xq, &s->xq2, &lw->w1, dim, hidden_dim);
         matmul_quant_batch2(s->hb2, s->hb2_b2, &s->xq, &s->xq2, &lw->w3, dim, hidden_dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         for (int i = 0; i < hidden_dim; i++) {
             float v0 = s->hb[i];
-            v0 *= (1.0f / (1.0f + expf(-v0)));
+            v0 *= fast_sigmoid_f32(v0);
             s->hb[i] = v0 * s->hb2[i];
 
             float v1 = s->hb_b2[i];
-            v1 *= (1.0f / (1.0f + expf(-v1)));
+            v1 *= fast_sigmoid_f32(v1);
             s->hb_b2[i] = v1 * s->hb2_b2[i];
         }
 
         quantize_vec_q8(s->hb,    &s->xq,  hidden_dim);
         quantize_vec_q8(s->hb_b2, &s->xq2, hidden_dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         matmul_quant_batch2(s->xb, s->xb_b2, &s->xq, &s->xq2, &lw->w2, hidden_dim, dim);
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
         for (int i = 0; i < dim; i++) {
             s->x[i]  += s->xb[i];
             s->x2[i] += s->xb_b2[i];
         }
+        if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); }
     }
 
+    if (g_prof_active) pt0 = nspire_prof_now();
     rmsnorm_scaled(s->x,  s->x,  m->rms_final, dim, inv_dim);
     rmsnorm_scaled(s->x2, s->x2, m->rms_final, dim, inv_dim);
     quantize_vec_q8(s->x,  &s->xq,  dim);
     quantize_vec_q8(s->x2, &s->xq2, dim);
+    if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_misc_ticks += nspire_prof_delta(pt0, pt1); pt0 = pt1; }
     matmul_quant_batch2(s->logits, s->logits2, &s->xq, &s->xq2, m->wcls, dim, p->vocab_size);
+    if (g_prof_active) { pt1 = nspire_prof_now(); g_prof_matmul_ticks += nspire_prof_delta(pt0, pt1); }
 }
 
 static int argmax(const float *v, int n) {
@@ -2217,6 +2395,73 @@ typedef char draft_table_size_check[
 static DraftEntry g_draft_tbl[DRAFT_TABLE_SIZE] __attribute__((aligned(32)));
 static int g_disable_speculative = 0;
 static int g_last_spec_hits = 0;
+static uint16_t g_turn_toks[MAX_SEQ_LEN];
+static int      g_turn_tok_len = 0;
+static int      g_gen_hist[16];
+static int      g_gen_hist_len = 0;
+
+static void rep_guard_reset(void) {
+    g_gen_hist_len = 0;
+}
+
+static int rep_guard_push_and_check(int tok) {
+    if (g_gen_hist_len < 16) {
+        g_gen_hist[g_gen_hist_len++] = tok;
+    } else {
+        memmove(&g_gen_hist[0], &g_gen_hist[1], 15 * sizeof(int));
+        g_gen_hist[15] = tok;
+    }
+    /* Same 1 token repeated 8x in a row */
+    if (g_gen_hist_len >= 8) {
+        int n = g_gen_hist_len;
+        int same1 = 1;
+        for (int i = 1; i < 8; i++) {
+            if (g_gen_hist[n - 1 - i] != g_gen_hist[n - 1]) { same1 = 0; break; }
+        }
+        if (same1) return 1;
+    }
+    /* Same 2-token cycle repeated 6x in a row (12 tokens, e.g. "6+6+6+6+6+6+") */
+    if (g_gen_hist_len >= 12) {
+        int n = g_gen_hist_len;
+        int t0 = g_gen_hist[n - 2];
+        int t1 = g_gen_hist[n - 1];
+        if (t0 != t1) {
+            int same2 = 1;
+            for (int k = 1; k < 6; k++) {
+                if (g_gen_hist[n - 2 - 2 * k] != t0 || g_gen_hist[n - 1 - 2 * k] != t1) {
+                    same2 = 0;
+                    break;
+                }
+            }
+            if (same2) return 1;
+        }
+    }
+    return 0;
+}
+
+static void turn_draft_reset(void) {
+    g_turn_tok_len = 0;
+}
+
+static void turn_draft_push(int tok) {
+    if (g_turn_tok_len < MAX_SEQ_LEN && tok >= 0 && tok <= 65535) {
+        g_turn_toks[g_turn_tok_len++] = (uint16_t)tok;
+    }
+}
+
+static int is_tag_boundary_token(const Tokenizer *t, int tok_id, int in_tag) {
+    if (!t || !t->vocab || tok_id < 0 || tok_id >= t->vocab_size) return 0;
+    const char *p = t->vocab[tok_id];
+    if (!p) return 0;
+    if (strstr(p, "</calc>") || strstr(p, "</cas>") || strstr(p, "</plot>")) {
+        return 1;
+    }
+    if (in_tag &&
+        (strstr(p, "<calc>") || strstr(p, "<cas>") || strstr(p, "<plot>"))) {
+        return 1;
+    }
+    return 0;
+}
 
 static uint32_t draft_hash(uint16_t k0, uint16_t k1) {
     uint32_t h = ((uint32_t)k0 * 2654435761u) ^ ((uint32_t)k1 * 2246822519u);
@@ -2264,6 +2509,37 @@ static int stem_draft_lookup(int prev_tok, int cur_tok) {
         }
     }
     return 0;
+}
+
+static int dynamic_draft_lookup(int prev_tok, int cur_tok) {
+    if (prev_tok >= 0 && cur_tok > 2 && prev_tok <= 65535 && cur_tok <= 65535) {
+        int n = g_turn_tok_len;
+        uint16_t k0 = (uint16_t)prev_tok;
+        uint16_t k1 = (uint16_t)cur_tok;
+        /* Pass 1: 3-token suffix match (highest precision) */
+        if (n >= 3) {
+            uint16_t k_m2 = g_turn_toks[n - 3];
+            for (int i = n - 2; i >= 2; i--) {
+                if (g_turn_toks[i] == k1 && g_turn_toks[i - 1] == k0 &&
+                    g_turn_toks[i - 2] == k_m2) {
+                    int cand = (int)g_turn_toks[i + 1];
+                    if (cand > 2 && cand != USER_TAG_ID) {
+                        return cand;
+                    }
+                }
+            }
+        }
+        /* Pass 2: 2-token suffix match from current prompt / reply */
+        for (int i = n - 2; i >= 1; i--) {
+            if (g_turn_toks[i] == k1 && g_turn_toks[i - 1] == k0) {
+                int cand = (int)g_turn_toks[i + 1];
+                if (cand > 2 && cand != USER_TAG_ID) {
+                    return cand;
+                }
+            }
+        }
+    }
+    return stem_draft_lookup(prev_tok, cur_tok);
 }
 
 static void build_stem_draft_table(const Tokenizer *t) {
@@ -2325,7 +2601,26 @@ static void build_stem_draft_table(const Tokenizer *t) {
         "Etape 2 : ",
         "Etape 3 : ",
         " ohm.",
-        " m/s^2"
+        " m/s^2",
+        " = <cas>",
+        " from ",
+        " to ",
+        " de ",
+        " a ",
+        " A.",
+        " V.",
+        " W.",
+        " Hz.",
+        " m.",
+        " J.",
+        " N.",
+        " deg (",
+        " rad).",
+        " / 1000",
+        " * 1000",
+        ", x)",
+        ", x, ",
+        " = 0, x)"
     };
 
     int toks[64];
@@ -2565,10 +2860,10 @@ static void update_live_tok_status(UIState *ui, const NspireTimer *timer,
                                    int gen_count, int aborted) {
     char st_buf[32];
     if (gen_count <= 0) {
-        snprintf(st_buf, sizeof(st_buf), "%s", aborted ? "STOP 0.00 tok/s" : "GEN.. [ESC]");
+        snprintf(st_buf, sizeof(st_buf), "%s", aborted ? "STOP 0.00 t/s" : "GEN.. [ESC]");
     } else {
         uint64_t tok_s_x100 = nspire_timer_tok_s_x100(timer, gen_count);
-        snprintf(st_buf, sizeof(st_buf), "%s%lu.%02lu tok/s",
+        snprintf(st_buf, sizeof(st_buf), "%s%lu.%02lu t/s",
                  aborted ? "STOP " : "",
                  (unsigned long)(tok_s_x100 / 100ULL),
                  (unsigned long)(tok_s_x100 % 100ULL));
@@ -2746,12 +3041,14 @@ static int handle_in_tag_piece(Model *m, RunState *s, const Tokenizer *tok,
 
     if (*expr_len >= CALC_MAX_EXPR) {
         ui_msg_set_calc_pending(ui, ai_idx, 0);
-        ui_msg_append_text(ui, ai_idx, " [calc limit] ");
+        ui_msg_append_text(ui, ai_idx, " [calc limit]");
         *tag_state = TAG_STATE_NORMAL;
         *expr_len = 0;
         expr_buf[0] = '\0';
         tail_buf[0] = '\0';
         pending_tag[0] = '\0';
+        ui_render(ui);
+        return 0;
     }
     ui_render(ui);
     return 1;
@@ -2777,7 +3074,19 @@ static int emit_predicted_token(Model *m, RunState *s, const Tokenizer *tok,
     (*gen_count)++;
     *prev_tok = *cur_tok;
     *cur_tok = next;
+    turn_draft_push(next);
     update_live_tok_status(ui, timer, *gen_count, 0);
+
+    if (rep_guard_push_and_check(next)) {
+        ui_msg_set_calc_pending(ui, ai_idx, 0);
+        ui_msg_append_text(ui, ai_idx, " [loop stopped]");
+        *tag_state = TAG_STATE_NORMAL;
+        *calc_len = 0;
+        calc_expr_buf[0] = '\0';
+        pending_tag[0] = '\0';
+        ui_render(ui);
+        return 0;
+    }
 
     if (*tag_state == TAG_STATE_NORMAL) {
         return handle_normal_piece(ui, ai_idx, piece, tag_state, tail_buf,
@@ -2877,16 +3186,19 @@ static void save_turn_anchor(const Tokenizer *tok, const char *user_ascii, const
  * TI-Nspire .tns Uncompressed PKZIP + Notes XML Exporter
  * ========================================================================= */
 
-static uint32_t zip_crc32(const void *data, size_t len) {
+static uint32_t zip_crc32_update(uint32_t crc, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
-    uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; i++) {
         crc ^= p[i];
         for (int b = 0; b < 8; b++) {
             crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
         }
     }
-    return crc ^ 0xFFFFFFFFu;
+    return crc;
+}
+
+static uint32_t zip_crc32(const void *data, size_t len) {
+    return zip_crc32_update(0xFFFFFFFFu, data, len) ^ 0xFFFFFFFFu;
 }
 
 static void put_u16_le(uint8_t *p, uint16_t v) {
@@ -3040,7 +3352,7 @@ static void build_export_payloads(const UIState *ui, size_t *out_txt_len,
     g_export_txt[0] = '\0';
     char hdr[160];
     snprintf(hdr, sizeof(hdr),
-             "=== nAI v2.2 STEM Session Notes ===\nPack: %s | CAS: %s\n\n",
+             "=== nAI v2.3 STEM Session Notes ===\nPack: %s | CAS: %s\n\n",
              ui->lang_badge[0] ? ui->lang_badge : "nAI", cas_backend_name());
     buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, hdr);
 
@@ -3061,10 +3373,16 @@ static void build_export_payloads(const UIState *ui, size_t *out_txt_len,
             buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, line);
         }
         if (m->plot.active) {
-            char px[96];
+            char px[96], px2[96];
             ui_normalize_to_ascii(m->plot.expr, px, sizeof(px));
-            snprintf(line, sizeof(line), "  [PLOT] y = %s, domain [%.6g, %.6g]\n",
-                     px, m->plot.xmin, m->plot.xmax);
+            if (m->plot.has_expr2 && m->plot.expr2[0] != '\0') {
+                ui_normalize_to_ascii(m->plot.expr2, px2, sizeof(px2));
+                snprintf(line, sizeof(line), "  [PLOT] y = %s ; %s, domain [%.6g, %.6g]\n",
+                         px, px2, m->plot.xmin, m->plot.xmax);
+            } else {
+                snprintf(line, sizeof(line), "  [PLOT] y = %s, domain [%.6g, %.6g]\n",
+                         px, m->plot.xmin, m->plot.xmax);
+            }
             buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, line);
         }
         buf_append_raw(g_export_txt, sizeof(g_export_txt), &tpos, "\n");
@@ -3084,29 +3402,233 @@ static void build_export_payloads(const UIState *ui, size_t *out_txt_len,
     *out_prob_len = ppos;
 }
 
-static int try_export_in_dir(const char *dir, size_t txt_len, size_t prob_len,
+/* =========================================================================
+ * Binary Session Save/Reload (nAI_session.bin.tns) & Notes Reader (/notes)
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    int32_t  msg_count;
+    int32_t  is_fr;
+    char     last_math_expr[160];
+    TurnAnchor anchor;
+} SessionBinHeader;
+
+typedef struct {
+    int32_t     is_ai;
+    int32_t     text_len;
+    char        text[UI_MSG_MAX_TEXT];
+    int32_t     n_calcs;
+    UICalcEntry calcs[UI_MAX_CALCS_PER_MSG];
+    int32_t     plot_active;
+    int32_t     plot_has_expr2;
+    char        plot_expr[72];
+    char        plot_expr2[72];
+    double      plot_xmin;
+    double      plot_xmax;
+} SessionMsgRecord;
+
+static int write_crc_chunk(const void *buf, size_t len, FILE *f, uint32_t *crc) {
+    if (fwrite(buf, 1, len, f) != len) return 0;
+    *crc = zip_crc32_update(*crc, buf, len);
+    return 1;
+}
+
+static int read_crc_chunk(void *buf, size_t len, FILE *f, uint32_t *crc) {
+    if (fread(buf, 1, len, f) != len) return 0;
+    *crc = zip_crc32_update(*crc, buf, len);
+    return 1;
+}
+
+static int save_session_bin_to_path(const UIState *ui, const char *path) {
+    static SessionBinHeader sh;
+    static SessionMsgRecord rec;
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+
+    memset(&sh, 0, sizeof(sh));
+    sh.magic = SESSION_MAGIC;
+    sh.version = SESSION_VERSION;
+    sh.msg_count = ui->msg_count;
+    sh.is_fr = ui->is_fr;
+    snprintf(sh.last_math_expr, sizeof(sh.last_math_expr), "%s", g_last_math_expr);
+    sh.anchor = g_turn_anchor;
+
+    uint32_t crc = 0xFFFFFFFFu;
+    int ok = write_crc_chunk(&sh, sizeof(sh), f, &crc);
+    for (int i = 0; ok && i < ui->msg_count; i++) {
+        const UIMsg *m = &ui->msgs[i];
+        memset(&rec, 0, sizeof(rec));
+        rec.is_ai = m->is_ai;
+        rec.text_len = m->text_len;
+        memcpy(rec.text, m->text, UI_MSG_MAX_TEXT);
+        rec.n_calcs = m->n_calcs;
+        memcpy(rec.calcs, m->calcs, sizeof(rec.calcs));
+        rec.plot_active = m->plot.active;
+        rec.plot_has_expr2 = m->plot.has_expr2;
+        snprintf(rec.plot_expr, sizeof(rec.plot_expr), "%.71s", m->plot.expr);
+        snprintf(rec.plot_expr2, sizeof(rec.plot_expr2), "%.71s", m->plot.expr2);
+        rec.plot_xmin = m->plot.xmin;
+        rec.plot_xmax = m->plot.xmax;
+        ok = write_crc_chunk(&rec, sizeof(rec), f, &crc);
+    }
+    uint32_t final_crc = crc ^ 0xFFFFFFFFu;
+    if (ok && fwrite(&final_crc, sizeof(final_crc), 1, f) != 1) ok = 0;
+    if (fflush(f) != 0 || ferror(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
+
+static int try_load_session_file(UIState *ui, const char *path) {
+    static SessionBinHeader sh;
+    static SessionMsgRecord rec;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+
+    uint32_t crc = 0xFFFFFFFFu;
+    if (!read_crc_chunk(&sh, sizeof(sh), f, &crc) ||
+        sh.magic != SESSION_MAGIC ||
+        sh.version != SESSION_VERSION ||
+        sh.msg_count < 0 || sh.msg_count > UI_MAX_MSGS) {
+        fclose(f);
+        return 0;
+    }
+
+    /* Pass 1: verify full CRC32 before mutating active UI state. */
+    for (int i = 0; i < sh.msg_count; i++) {
+        if (!read_crc_chunk(&rec, sizeof(rec), f, &crc)) {
+            fclose(f);
+            return 0;
+        }
+    }
+    uint32_t stored_crc = 0;
+    if (fread(&stored_crc, sizeof(stored_crc), 1, f) != 1 ||
+        stored_crc != (crc ^ 0xFFFFFFFFu)) {
+        fclose(f);
+        return 0;
+    }
+
+    /* Pass 2: restore validated records cleanly. */
+    if (fseek(f, (long)sizeof(sh), SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    ui_clear_msgs(ui);
+    for (int i = 0; i < sh.msg_count; i++) {
+        if (fread(&rec, sizeof(rec), 1, f) != 1) break;
+        int idx = ui_add_msg(ui, rec.is_ai, "");
+        if (idx < 0) continue;
+        UIMsg *m = &ui->msgs[idx];
+        int tlen = rec.text_len;
+        if (tlen < 0) tlen = 0;
+        if (tlen >= UI_MSG_MAX_TEXT) tlen = UI_MSG_MAX_TEXT - 1;
+        memcpy(m->text, rec.text, (size_t)tlen);
+        m->text[tlen] = '\0';
+        m->text_len = tlen;
+        int nc = rec.n_calcs;
+        if (nc < 0) nc = 0;
+        if (nc > UI_MAX_CALCS_PER_MSG) nc = UI_MAX_CALCS_PER_MSG;
+        m->n_calcs = nc;
+        memcpy(m->calcs, rec.calcs, sizeof(m->calcs));
+        if (rec.plot_active && rec.plot_expr[0] != '\0') {
+            char spec[192], x0s[24], x1s[24];
+            nspire_format_num(rec.plot_xmin, x0s, sizeof(x0s));
+            nspire_format_num(rec.plot_xmax, x1s, sizeof(x1s));
+            if (rec.plot_has_expr2 && rec.plot_expr2[0] != '\0') {
+                snprintf(spec, sizeof(spec), "%.60s; %.60s, %s, %s",
+                         rec.plot_expr, rec.plot_expr2, x0s, x1s);
+            } else {
+                snprintf(spec, sizeof(spec), "%.70s, %s, %s",
+                         rec.plot_expr, x0s, x1s);
+            }
+            ui_msg_set_plot(ui, idx, spec);
+        }
+    }
+    fclose(f);
+    sh.last_math_expr[sizeof(sh.last_math_expr) - 1] = '\0';
+    snprintf(g_last_math_expr, sizeof(g_last_math_expr), "%s", sh.last_math_expr);
+    g_turn_anchor = sh.anchor;
+    if (g_turn_anchor.n_tokens < 0 || g_turn_anchor.n_tokens > ANCHOR_MAX_TOKENS) {
+        g_turn_anchor.n_tokens = 0;
+        g_turn_anchor.valid = 0;
+    }
+    ui->scroll_y = 0;
+    ui->auto_scroll = 1;
+    return 1;
+}
+
+static int load_session_bin_from_dir(UIState *ui, const char *dir,
+                                     char *out_path, size_t out_cap) {
+    if (!ui) return 0;
+    const char *primary = (dir && dir[0] != '\0') ? dir : g_app_dir;
+    char path[256];
+    const char *sep = (primary[0] != '\0' && primary[strlen(primary) - 1] == '/') ? "" : "/";
+    snprintf(path, sizeof(path), "%.190s%s%s", primary, sep, EXPORT_SESSION_NAME);
+    if (try_load_session_file(ui, path)) {
+        if (out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", path);
+        return 1;
+    }
+    if (strcmp(primary, "/documents") != 0) {
+        snprintf(path, sizeof(path), "/documents/%s", EXPORT_SESSION_NAME);
+        if (try_load_session_file(ui, path)) {
+            if (out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", path);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int load_notes_text_from_dir(const char *dir, char *buf, size_t cap,
+                                    char *out_path, size_t out_cap) {
+    if (!buf || cap < 2) return 0;
+    const char *primary = (dir && dir[0] != '\0') ? dir : g_app_dir;
+    const char *dirs[2] = { primary, (strcmp(primary, "/documents") != 0) ? "/documents" : NULL };
+    for (int i = 0; i < 2; i++) {
+        if (!dirs[i]) continue;
+        char path[256];
+        const char *sep = (dirs[i][0] != '\0' && dirs[i][strlen(dirs[i]) - 1] == '/') ? "" : "/";
+        snprintf(path, sizeof(path), "%.190s%s%s", dirs[i], sep, EXPORT_TXT_NAME);
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        size_t n = fread(buf, 1, cap - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        if (n > 0) {
+            if (out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", path);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int try_export_in_dir(const char *dir, const UIState *ui, size_t txt_len, size_t prob_len,
                              char *out_saved_path, size_t out_cap) {
     static const char DOC_XML[] =
         "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n"
         "<doc xmlns=\"urn:TI.Document\" ver=\"1.0\">"
         "<settings><autoApprox>0</autoApprox></settings></doc>\n";
 
-    char zip_path[256], txt_path[256];
+    char zip_path[256], txt_path[256], ses_path[256];
     const char *sep = (dir[0] != '\0' && dir[strlen(dir) - 1] == '/') ? "" : "/";
-    snprintf(zip_path, sizeof(zip_path), "%s%s%s", dir, sep, EXPORT_DOC_NAME);
-    snprintf(txt_path, sizeof(txt_path), "%s%s%s", dir, sep, EXPORT_TXT_NAME);
+    snprintf(zip_path, sizeof(zip_path), "%.190s%s%s", dir, sep, EXPORT_DOC_NAME);
+    snprintf(txt_path, sizeof(txt_path), "%.190s%s%s", dir, sep, EXPORT_TXT_NAME);
+    snprintf(ses_path, sizeof(ses_path), "%.190s%s%s", dir, sep, EXPORT_SESSION_NAME);
 
     int zip_ok = write_zip_2files(zip_path,
                                   "Document.xml", DOC_XML, sizeof(DOC_XML) - 1,
                                   "Problem1.xml", g_export_prob, prob_len);
     int txt_ok = write_text_file(txt_path, g_export_txt, txt_len);
+    int ses_ok = ui ? save_session_bin_to_path(ui, ses_path) : 0;
 
     if (zip_ok) {
         if (out_saved_path && out_cap > 0) snprintf(out_saved_path, out_cap, "%s", zip_path);
         return 1;
     }
-    if (txt_ok) {
-        if (out_saved_path && out_cap > 0) snprintf(out_saved_path, out_cap, "%s", txt_path);
+    if (txt_ok || ses_ok) {
+        if (out_saved_path && out_cap > 0) {
+            snprintf(out_saved_path, out_cap, "%s", txt_ok ? txt_path : ses_path);
+        }
         return 1;
     }
     return 0;
@@ -3122,11 +3644,11 @@ static int export_chat_notes_to_dir(const UIState *ui, const char *dir,
     if (txt_len == 0 || prob_len == 0) return 0;
 
     const char *primary = (dir && dir[0] != '\0') ? dir : g_app_dir;
-    if (try_export_in_dir(primary, txt_len, prob_len, out_saved_path, out_cap)) {
+    if (try_export_in_dir(primary, ui, txt_len, prob_len, out_saved_path, out_cap)) {
         return 1;
     }
     if (strcmp(primary, "/documents") != 0 &&
-        try_export_in_dir("/documents", txt_len, prob_len, out_saved_path, out_cap)) {
+        try_export_in_dir("/documents", ui, txt_len, prob_len, out_saved_path, out_cap)) {
         return 1;
     }
     return 0;
@@ -3141,6 +3663,31 @@ static int export_chat_notes_to_dir(const UIState *ui, const char *dir,
  *      available), leaving >= 192 tokens in the 256-token window for this turn.
  *   3. Runs 2-token batched prefill and exact-greedy STEM speculative decoding.
  */
+static void prepare_reply_anchor_from_ui(const Tokenizer *tok, const UIState *ui, int reply_idx) {
+    reset_turn_anchor();
+    if (!tok || !ui || reply_idx < 0 || reply_idx >= ui->msg_count) {
+        return;
+    }
+    const UIMsg *ai_msg = &ui->msgs[reply_idx];
+    if (!ai_msg->is_ai) {
+        return;
+    }
+    const char *user_txt = (reply_idx > 0 && !ui->msgs[reply_idx - 1].is_ai)
+                           ? ui->msgs[reply_idx - 1].text : "";
+    save_turn_anchor(tok, user_txt, ai_msg);
+
+    if (ai_msg->plot.active && ai_msg->plot.expr[0] != '\0') {
+        record_last_math_expr(ai_msg->plot.expr);
+    } else {
+        for (int k = ai_msg->n_calcs - 1; k >= 0; k--) {
+            if (ai_msg->calcs[k].is_cas && ai_msg->calcs[k].result[0] != '\0') {
+                record_last_math_expr(ai_msg->calcs[k].result);
+                break;
+            }
+        }
+    }
+}
+
 static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
                            UIState *ui, const char *display_user, const char *prompt) {
     reset_kv_cache(s, &m->cfg);
@@ -3200,6 +3747,11 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
     size_t calc_len = 0;
 
     /* Phase 1: Prompt prefill (2 tokens per weight sweep via forward_batch2) */
+    rep_guard_reset();
+    turn_draft_reset();
+    for (int i = 0; i < num_prompt; i++) {
+        turn_draft_push(prompt_tokens[i]);
+    }
     while (s->kv_pos < num_prompt) {
         if (ui_check_gen_keys(ui)) {
             aborted = 1;
@@ -3239,12 +3791,12 @@ static void run_generation(Model *m, RunState *s, const Tokenizer *tok,
         }
         int pos = s->kv_pos;
         int d1 = (!g_disable_speculative &&
-                  tag_state == TAG_STATE_NORMAL &&
                   pending_tag[0] == '\0' &&
                   pos + 1 < steps)
-                 ? stem_draft_lookup(prev_tok, cur_tok)
+                 ? dynamic_draft_lookup(prev_tok, cur_tok)
                  : 0;
-        if (d1 > 0 && !is_stop_token(tok, d1)) {
+        if (d1 > 0 && !is_stop_token(tok, d1) &&
+            !is_tag_boundary_token(tok, d1, tag_state != TAG_STATE_NORMAL)) {
             forward_batch2(m, s, cur_tok, d1, pos);
             s->kv_pos = pos + 1;
             int pred1 = argmax(s->logits, m->cfg.vocab_size);
@@ -3300,11 +3852,24 @@ done_gen:
     if (pending_tag[0] != '\0') {
         ui_msg_append_text(ui, ai_idx, pending_tag);
     }
-    ui_msg_set_calc_pending(ui, ai_idx, 0);
-
-    if (!aborted && display_user && display_user[0] != '\0' && ai_idx >= 0 && ai_idx < ui->msg_count) {
-        save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
+    if (tag_state != TAG_STATE_NORMAL) {
+        ui_msg_set_calc_pending(ui, ai_idx, 0);
+        if (calc_len > 0) {
+            if (tag_state == TAG_STATE_IN_CAS) {
+                char cas_res[UI_CALC_RES_CAP];
+                if (cas_eval(calc_expr_buf, cas_res, sizeof(cas_res))) {
+                    ui_msg_add_cas(ui, ai_idx, calc_expr_buf, cas_res);
+                } else {
+                    ui_msg_append_text(ui, ai_idx, " [incomplete tag]");
+                }
+            } else {
+                ui_msg_append_text(ui, ai_idx, " [incomplete tag]");
+            }
+        } else {
+            ui_msg_append_text(ui, ai_idx, " [incomplete tag]");
+        }
     }
+    ui_msg_set_calc_pending(ui, ai_idx, 0);
 
     ui->last_gen_tokens = gen_count;
     ui->last_gen_ms = nspire_timer_elapsed_ms(&timer);
@@ -3339,7 +3904,7 @@ static void run_direct_calc(const Tokenizer *tok, UIState *ui, const char *displ
 
     int ai_idx = ui_add_msg(ui, 1, "= ");
     ui_msg_add_calc(ui, ai_idx, expr, val_str);
-    save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
+    (void)tok;
     ui_set_status(ui, "CALC 0ms");
     ui_render(ui);
 }
@@ -3362,7 +3927,7 @@ static void run_direct_cas(const Tokenizer *tok, UIState *ui, const char *displa
     int ai_idx = ui_add_msg(ui, 1, "");
     ui_msg_add_cas(ui, ai_idx, expr, res_buf);
     record_last_math_expr(res_buf);
-    save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
+    (void)tok;
     ui_set_status(ui, "CAS OK");
     ui_render(ui);
 }
@@ -3378,7 +3943,7 @@ static void run_direct_plot(const Tokenizer *tok, UIState *ui, const char *displ
         if (ai_idx >= 0 && ai_idx < ui->msg_count && ui->msgs[ai_idx].plot.active) {
             record_last_math_expr(ui->msgs[ai_idx].plot.expr);
         }
-        save_turn_anchor(tok, display_user, &ui->msgs[ai_idx]);
+        (void)tok;
         ui_set_status(ui, "PLOT OK");
     }
     ui_render(ui);
@@ -3450,17 +4015,24 @@ static int starts_with_kw_ci(const char *s, const char *kw) {
 static void format_idle_status(const Model *m, char *buf, size_t cap) {
     uint64_t bytes = (uint64_t)expected_model_bytes(&m->cfg);
     uint64_t mib_x10 = (bytes * 10ULL + 524288ULL) / 1048576ULL;
-    const char *mode_tag = (m->load_mode == LOAD_MODE_STREAMING) ? "STR" : "RAM";
-    snprintf(buf, cap, "%s %lu.%luM", mode_tag,
-             (unsigned long)(mib_x10 / 10ULL),
-             (unsigned long)(mib_x10 % 10ULL));
+    if (m->load_mode == LOAD_MODE_STREAMING) {
+        snprintf(buf, cap, "STR %lu.%luM",
+                 (unsigned long)(mib_x10 / 10ULL),
+                 (unsigned long)(mib_x10 % 10ULL));
+    } else {
+        snprintf(buf, cap, "%lu.%luM",
+                 (unsigned long)(mib_x10 / 10ULL),
+                 (unsigned long)(mib_x10 % 10ULL));
+    }
 }
 
 /* =========================================================================
  * Interactive Entry Point
  * ========================================================================= */
 
+#ifndef NSPIRE_HOST_TEST
 static UIState g_ui;
+#endif
 
 static char *trim_whitespace(char *s) {
     while (*s != '\0' && isspace((unsigned char)*s)) {
@@ -3479,6 +4051,267 @@ typedef enum {
     LANG_LEGACY = 2
 } LangPack;
 
+/* Instant Direct Base Conversion Mode (`= bin/hex/dec/oct <n>` or direct shortcut): 0 ms. */
+static int parse_radix_u64(const char *raw, int force_bin_if_01, uint64_t *out_val, int *out_neg) {
+    if (!raw || !out_val || !out_neg) return 0;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%.95s", raw);
+    char *s = buf;
+    while (*s != '\0' && isspace((unsigned char)*s)) s++;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+    if (len == 0) return 0;
+
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; len--; }
+    else if (*s == '+') { s++; len--; }
+    if (len == 0) return 0;
+
+    int base = 10;
+    if (len >= 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
+        base = 2; s += 2; len -= 2;
+    } else if (len >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16; s += 2; len -= 2;
+    } else if (len >= 2 && s[0] == '0' && (s[1] == 'o' || s[1] == 'O')) {
+        base = 8; s += 2; len -= 2;
+    } else if (len >= 2 && (s[len - 1] == 'b' || s[len - 1] == 'B')) {
+        int all01 = 1;
+        for (size_t i = 0; i < len - 1; i++) {
+            if (s[i] != '0' && s[i] != '1') { all01 = 0; break; }
+        }
+        if (all01) { base = 2; s[--len] = '\0'; }
+    } else if (len >= 2 && (s[len - 1] == 'h' || s[len - 1] == 'H')) {
+        base = 16; s[--len] = '\0';
+    } else if (force_bin_if_01 && len >= 4) {
+        int all01 = 1;
+        for (size_t i = 0; i < len; i++) {
+            if (s[i] != '0' && s[i] != '1') { all01 = 0; break; }
+        }
+        if (all01) base = 2;
+    }
+
+    if (len == 0) return 0;
+    uint64_t acc = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '_' || c == ' ') continue;
+        int d = -1;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+        if (d < 0 || d >= base) return 0;
+        if (acc > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) return 0;
+        acc = acc * (uint64_t)base + (uint64_t)d;
+    }
+    *out_val = acc;
+    *out_neg = neg;
+    return 1;
+}
+
+static int format_base_convert(const char *target_base, const char *val_str,
+                               char *out_buf, size_t out_cap) {
+    int want_dec = (tolower((unsigned char)target_base[0]) == 'd');
+    uint64_t v = 0;
+    int neg = 0;
+    if (!parse_radix_u64(val_str, want_dec, &v, &neg)) {
+        return 0;
+    }
+    char c0 = (char)tolower((unsigned char)target_base[0]);
+    if (c0 == 'b') {
+        char bits[68];
+        int n = 0;
+        if (v == 0) {
+            bits[n++] = '0';
+        } else {
+            uint64_t t = v;
+            while (t > 0 && n < 64) {
+                bits[n++] = (char)('0' + (t & 1ULL));
+                t >>= 1;
+            }
+            for (int i = 0; i < n / 2; i++) {
+                char tmp = bits[i]; bits[i] = bits[n - 1 - i]; bits[n - 1 - i] = tmp;
+            }
+        }
+        bits[n] = '\0';
+        snprintf(out_buf, out_cap, "%s0b%s", neg ? "-" : "", bits);
+        return 1;
+    }
+    if (c0 == 'h') {
+        snprintf(out_buf, out_cap, "%s0x%llX", neg ? "-" : "", (unsigned long long)v);
+        return 1;
+    }
+    if (c0 == 'o') {
+        snprintf(out_buf, out_cap, "%s0o%llo", neg ? "-" : "", (unsigned long long)v);
+        return 1;
+    }
+    if (c0 == 'd') {
+        snprintf(out_buf, out_cap, "%s%llu", neg ? "-" : "", (unsigned long long)v);
+        return 1;
+    }
+    return 0;
+}
+
+static void run_base_convert(const Tokenizer *tok, UIState *ui,
+                             const char *display_user, const char *target_base,
+                             const char *val_str) {
+    ui_add_msg(ui, 0, display_user);
+    char res[UI_CALC_RES_CAP];
+    if (!format_base_convert(target_base, val_str, res, sizeof(res))) {
+        ui_add_msg(ui, 1, "base error: invalid integer or radix");
+        ui_set_status(ui, "BASE ERR");
+        ui_render(ui);
+        return;
+    }
+    char expr_lbl[UI_CALC_EXPR_CAP];
+    snprintf(expr_lbl, sizeof(expr_lbl), "%.8s(%.70s)", target_base, val_str);
+    int ai_idx = ui_add_msg(ui, 1, "");
+    ui_msg_add_calc(ui, ai_idx, expr_lbl, res);
+    (void)tok;
+    ui_set_status(ui, "BASE 0ms");
+    ui_render(ui);
+}
+
+/* Probe largest single contiguous free heap block up to 4 MiB (safe, immediately freed). */
+static uint32_t probe_free_heap_kb(void) {
+    for (uint32_t kb = 4096u; kb >= 64u; kb -= 64u) {
+        void *p = malloc((size_t)kb * 1024u);
+        if (p != NULL) {
+            free(p);
+            return kb;
+        }
+    }
+    return 0u;
+}
+
+/* Live deterministic 32-token on-device /bench profiler using hardware SP804 timer. */
+static void run_on_device_bench(Model *m, RunState *s, const Tokenizer *tok, UIState *ui) {
+    ui_add_msg(ui, 0, "/bench");
+    ui_set_status(ui, "BENCH..");
+    ui_render(ui);
+
+    const char *bp = tok->is_chat_v12 ? DEMO_PROMPT_V12 : DEMO_PROMPT_EN;
+    int ptoks[MAX_SEQ_LEN];
+    int np = encode_text(tok, bp, 1, tok->is_chat_v12 ? 0 : 1, ptoks, 64);
+    if (np < 2) { ptoks[0] = BOS_ID; ptoks[1] = 10; np = 2; }
+
+    reset_kv_cache(s, &m->cfg);
+    g_prof_matmul_ticks = 0;
+    g_prof_attn_ticks = 0;
+    g_prof_misc_ticks = 0;
+    g_prof_active = 1;
+
+    NspireTimer t_total, t_pre, t_dec;
+    nspire_timer_start(&t_total);
+    nspire_timer_start(&t_pre);
+
+    float *logits = NULL;
+    turn_draft_reset();
+    for (int i = 0; i < np; i++) {
+        turn_draft_push(ptoks[i]);
+    }
+    s->kv_pos = 0;
+    while (s->kv_pos < np) {
+        if (!g_disable_speculative && s->kv_pos + 1 < np) {
+            forward_batch2(m, s, ptoks[s->kv_pos], ptoks[s->kv_pos + 1], s->kv_pos);
+            logits = s->logits2;
+            s->kv_pos += 2;
+        } else {
+            logits = forward(m, s, ptoks[s->kv_pos], s->kv_pos);
+            s->kv_pos++;
+        }
+    }
+    uint32_t prefill_ms = nspire_timer_elapsed_ms(&t_pre);
+    nspire_timer_stop(&t_pre);
+
+    int prev_tok = (np >= 2) ? ptoks[np - 2] : BOS_ID;
+    int cur_tok  = ptoks[np - 1];
+    int target_gen = 32;
+    int gen = 0;
+    int spec_hits = 0;
+    int steps = m->cfg.seq_len;
+    if (steps > MAX_SEQ_LEN) steps = MAX_SEQ_LEN;
+
+    nspire_timer_start(&t_dec);
+    if (logits && s->kv_pos < steps) {
+        int next = argmax(logits, m->cfg.vocab_size);
+        prev_tok = cur_tok;
+        cur_tok = next;
+        turn_draft_push(next);
+        gen++;
+    }
+    while (gen < target_gen && s->kv_pos < steps) {
+        int pos = s->kv_pos;
+        int d1 = (!g_disable_speculative && pos + 1 < steps)
+                 ? dynamic_draft_lookup(prev_tok, cur_tok) : 0;
+        if (d1 > 0 && !is_stop_token(tok, d1)) {
+            forward_batch2(m, s, cur_tok, d1, pos);
+            int p1 = argmax(s->logits, m->cfg.vocab_size);
+            if (p1 == d1) {
+                int p2 = argmax(s->logits2, m->cfg.vocab_size);
+                s->kv_pos = pos + 2;
+                prev_tok = d1;
+                cur_tok = p2;
+                turn_draft_push(d1);
+                turn_draft_push(p2);
+                gen += 2;
+                spec_hits++;
+            } else {
+                s->kv_pos = pos + 1;
+                prev_tok = cur_tok;
+                cur_tok = p1;
+                turn_draft_push(p1);
+                gen++;
+            }
+        } else {
+            float *lg = forward(m, s, cur_tok, pos);
+            s->kv_pos = pos + 1;
+            int p1 = argmax(lg, m->cfg.vocab_size);
+            prev_tok = cur_tok;
+            cur_tok = p1;
+            turn_draft_push(p1);
+            gen++;
+        }
+    }
+    uint32_t decode_ms = nspire_timer_elapsed_ms(&t_dec);
+    uint64_t tok_s_x100 = nspire_timer_tok_s_x100(&t_dec, gen);
+    nspire_timer_stop(&t_dec);
+    nspire_timer_stop(&t_total);
+    g_prof_active = 0;
+    reset_kv_cache(s, &m->cfg);
+
+    uint64_t sum_t = g_prof_matmul_ticks + g_prof_attn_ticks + g_prof_misc_ticks;
+    if (sum_t == 0) sum_t = 1;
+    uint32_t mm_pct = (uint32_t)((g_prof_matmul_ticks * 100ULL) / sum_t);
+    uint32_t at_pct = (uint32_t)((g_prof_attn_ticks * 100ULL) / sum_t);
+    uint32_t ms_pct = (mm_pct + at_pct <= 100u) ? (100u - mm_pct - at_pct) : 0u;
+    uint64_t bytes = (uint64_t)expected_model_bytes(&m->cfg);
+    uint64_t mib_x10 = (bytes * 10ULL + 524288ULL) / 1048576ULL;
+    uint32_t free_kb = probe_free_heap_kb();
+
+    char report[360];
+    snprintf(report, sizeof(report),
+             "Bench (%s %lu.%luM, %s): prefill=%lums (%dt), decode=%lums (%dt, %lu.%02lu tok/s). "
+             "Stages: matmul %lu%%, attn %lu%%, misc %lu%%. spec=%d, free>=%luKB.",
+             m->is_q4 ? "Q4_0" : "Q8_0",
+             (unsigned long)(mib_x10 / 10ULL), (unsigned long)(mib_x10 % 10ULL),
+             load_mode_name(m->load_mode),
+             (unsigned long)prefill_ms, np,
+             (unsigned long)decode_ms, gen,
+             (unsigned long)(tok_s_x100 / 100ULL), (unsigned long)(tok_s_x100 % 100ULL),
+             (unsigned long)mm_pct, (unsigned long)at_pct, (unsigned long)ms_pct,
+             spec_hits, (unsigned long)free_kb);
+    ui_add_msg(ui, 1, report);
+
+    char st[32];
+    snprintf(st, sizeof(st), "%lu.%02lu t/s",
+             (unsigned long)(tok_s_x100 / 100ULL), (unsigned long)(tok_s_x100 % 100ULL));
+    ui_set_status(ui, st);
+    ui_render(ui);
+}
+
+static char g_mpath_buf[256];
+static char g_tpath_buf[256];
+
 static int file_exists(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -3488,7 +4321,33 @@ static int file_exists(const char *path) {
     return 1;
 }
 
+static int probe_reloc_pair(const char *base_dir, const char *subdir,
+                            char *out_m, size_t mcap, char *out_t, size_t tcap) {
+    const char *sep = (base_dir[0] != '\0' && base_dir[strlen(base_dir) - 1] == '/') ? "" : "/";
+    if (subdir && subdir[0] != '\0') {
+        snprintf(out_t, tcap, "%.175s%s%s/tokenizer.bin.tns", base_dir, sep, subdir);
+        snprintf(out_m, mcap, "%.175s%s%s/model_q4.bin.tns", base_dir, sep, subdir);
+        if (file_exists(out_m) && file_exists(out_t)) return 1;
+        snprintf(out_m, mcap, "%.175s%s%s/model_q8.bin.tns", base_dir, sep, subdir);
+        if (file_exists(out_m) && file_exists(out_t)) return 1;
+    } else {
+        snprintf(out_t, tcap, "%.180s%stokenizer.bin.tns", base_dir, sep);
+        snprintf(out_m, mcap, "%.180s%smodel_q4.bin.tns", base_dir, sep);
+        if (file_exists(out_m) && file_exists(out_t)) return 1;
+        snprintf(out_m, mcap, "%.180s%smodel_q8.bin.tns", base_dir, sep);
+        if (file_exists(out_m) && file_exists(out_t)) return 1;
+    }
+    return 0;
+}
+
 static void get_lang_paths(LangPack lang, const char **model_path, const char **tok_path) {
+    const char *sub = (lang == LANG_EN) ? "en" : ((lang == LANG_FR) ? "fr" : "");
+    if (probe_reloc_pair(g_app_dir, sub, g_mpath_buf, sizeof(g_mpath_buf),
+                         g_tpath_buf, sizeof(g_tpath_buf))) {
+        *model_path = g_mpath_buf;
+        *tok_path = g_tpath_buf;
+        return;
+    }
     if (lang == LANG_EN) {
         *model_path = file_exists(EN_MODEL_Q4_PATH) ? EN_MODEL_Q4_PATH : EN_MODEL_Q8_PATH;
         *tok_path = EN_TOKENIZER_PATH;
@@ -3540,7 +4399,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
     char l1[64], l2[64];
     snprintf(l1, sizeof(l1), "Loading [%s] model...", lang_code(lang));
     snprintf(l2, sizeof(l2), "Arch: %s %s", BUILD_TARGET_TAG, BUILD_KERNEL_TAG);
-    ui_draw_splash(ui, "v2.2 RGB565", l1, l2, "Reading Q4_0/Q8_0 weights...");
+    ui_draw_splash(ui, "v2.3 Graphite", l1, l2, "Reading Q4_0/Q8_0 weights...");
 
     if (!load_model(mpath, m)) {
         ui_draw_splash(ui, "ERROR", "Failed to load model binary", mpath, "Press any key to exit");
@@ -3552,7 +4411,7 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
              (long)m->cfg.n_heads, (long)m->cfg.vocab_size,
              m->is_q4 ? "Q4_0" : "Q8_0");
     snprintf(l2, sizeof(l2), "Mode: %s", load_mode_name(m->load_mode));
-    ui_draw_splash(ui, "v2.2 RGB565", l1, l2, "Loading BPE tokenizer...");
+    ui_draw_splash(ui, "v2.3 Graphite", l1, l2, "Loading BPE tokenizer...");
 
     if (!load_tokenizer(tpath, tok, m->cfg.vocab_size)) {
         ui_draw_splash(ui, "ERROR", "Failed to load tokenizer.bin.tns", tpath, "Press any key to exit");
@@ -3570,6 +4429,17 @@ static int load_language_pack(LangPack lang, Model *m, RunState *s,
     char badge[16];
     format_lang_badge(lang, m, badge, sizeof(badge));
     ui_set_lang(ui, badge, lang == LANG_FR);
+    {
+        uint64_t bytes = (uint64_t)expected_model_bytes(&m->cfg);
+        uint64_t mib_x10 = (bytes * 10ULL + 524288ULL) / 1048576ULL;
+        char hw[64];
+        snprintf(hw, sizeof(hw), "%s %s . %s %lu.%luM . %s",
+                 BUILD_TARGET_TAG, BUILD_KERNEL_TAG,
+                 m->is_q4 ? "NSQ4" : "NSQ8",
+                 (unsigned long)(mib_x10 / 10ULL), (unsigned long)(mib_x10 % 10ULL),
+                 load_mode_name(m->load_mode));
+        ui_set_hw_info(ui, hw);
+    }
     return 1;
 }
 
@@ -3607,13 +4477,14 @@ static void format_stem_prompt(LangPack lang, const Tokenizer *tok,
 }
 
 static void add_welcome_msg(UIState *ui, const Model *m, const Tokenizer *tok, LangPack lang) {
-    char msg[240];
+    char msg[256];
     snprintf(msg, sizeof(msg),
-             "Loaded %s (%s, dim=%ld L=%ld %s, %s). Keys: MENU=STEM, VAR=calc, TAB=EN/FR, DOC=clear, Up/Dn=scroll.",
+             "Loaded %s (%s, %ldL d=%ld, %s, %s). CAS: %s. Tabs: Ctrl+</> or Ctrl+1..4.",
              lang_code(lang), m->is_q4 ? "Q4_0" : "Q8_0",
-             (long)m->cfg.dim, (long)m->cfg.n_layers,
+             (long)m->cfg.n_layers, (long)m->cfg.dim,
              load_mode_name(m->load_mode),
-             tok->is_chat_v12 ? (m->is_q4 ? "v2.2" : "v1.2") : "legacy");
+             tok->is_chat_v12 ? (m->is_q4 ? "v2.3" : "v1.2") : "legacy",
+             cas_backend_name());
     ui_add_msg(ui, 1, msg);
 }
 
@@ -3635,6 +4506,7 @@ static void handle_switch_lang(LangPack *active_lang, LangPack target,
         *active_lang = target;
         reset_kv_cache(state, &model->cfg);
         reset_turn_anchor();
+        ui_clear_reply_pin(ui);
         ui_add_msg(ui, 1, (target == LANG_FR) ? "Mode Francais actif." : "English mode active.");
         char idle_st[32];
         format_idle_status(model, idle_st, sizeof(idle_st));
@@ -3661,14 +4533,42 @@ static void perform_export_notes(UIState *ui) {
     ui_render(ui);
 }
 
+static void perform_view_notes(UIState *ui) {
+    char loaded_path[256];
+    if (load_notes_text_from_dir(g_app_dir, g_export_txt, sizeof(g_export_txt),
+                                 loaded_path, sizeof(loaded_path))) {
+        ui_open_notes_viewer(ui, EXPORT_TXT_NAME, g_export_txt);
+    } else {
+        snprintf(g_export_txt, sizeof(g_export_txt),
+                 "No saved notes yet.\n\n"
+                 "Press Ctrl+S (or type /export) in Chat\n"
+                 "to save notes and a CRC32 session snapshot.");
+        ui_open_notes_viewer(ui, EXPORT_TXT_NAME, g_export_txt);
+    }
+    ui_render(ui);
+}
+
+static void perform_load_session(UIState *ui, RunState *state, const Model *m) {
+    char loaded_path[256];
+    if (load_session_bin_from_dir(ui, g_app_dir, loaded_path, sizeof(loaded_path))) {
+        reset_kv_cache(state, &m->cfg);
+        reset_turn_anchor();
+        ui_clear_reply_pin(ui);
+        ui_show_toast(ui, "Session restored");
+        ui_set_status(ui, "LOADED");
+    } else {
+        ui_show_toast(ui, "No saved session found (Ctrl+S first)");
+        ui_set_status(ui, "NO SESSION");
+    }
+    ui_render(ui);
+}
+
 #ifndef NSPIRE_HOST_TEST
-int main(int argc, char **argv) {
+static int run_nspire_llm_app(void) {
     Model model;
     RunState state;
     Tokenizer tok;
     LangPack active_lang = LANG_EN;
-
-    init_app_dir((argc > 0 && argv) ? argv[0] : NULL);
 
     memset(&model, 0, sizeof(model));
     memset(&state, 0, sizeof(state));
@@ -3679,9 +4579,9 @@ int main(int argc, char **argv) {
     }
 
     if (!detect_startup_language(&active_lang)) {
-        ui_draw_splash(&g_ui, "v2.2 ERROR",
+        ui_draw_splash(&g_ui, "v2.3 ERROR",
                        "No model pack found under",
-                       "/documents/nspire-llm/ (or en/, fr/)",
+                       g_app_dir,
                        "Press any key to exit");
         ui_wait_any_key();
         ui_shutdown(&g_ui);
@@ -3713,6 +4613,18 @@ int main(int argc, char **argv) {
         }
         if (act == UI_ACT_EXPORT) {
             perform_export_notes(&g_ui);
+            continue;
+        }
+        if (act == UI_ACT_VIEW_NOTES) {
+            perform_view_notes(&g_ui);
+            continue;
+        }
+        if (act == UI_ACT_LOAD_SESSION) {
+            perform_load_session(&g_ui, &state, &model);
+            continue;
+        }
+        if (act == UI_ACT_BENCH) {
+            run_on_device_bench(&model, &state, &tok, &g_ui);
             continue;
         }
         if (act == UI_ACT_CLEAR) {
@@ -3755,10 +4667,21 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        /* Explicit single-follow-up pin: consume once, then auto-revert to standalone. */
+        int reply_idx = g_ui.reply_msg_idx;
+        ui_clear_reply_pin(&g_ui);
+        prepare_reply_anchor_from_ui(&tok, &g_ui, reply_idx);
+
         if (strcmp(ascii_cmd, "/quit") == 0 || strcmp(ascii_cmd, "/exit") == 0) {
             break;
         } else if (strcmp(ascii_cmd, "/export") == 0) {
             perform_export_notes(&g_ui);
+        } else if (strcmp(ascii_cmd, "/notes") == 0) {
+            perform_view_notes(&g_ui);
+        } else if (strcmp(ascii_cmd, "/load") == 0) {
+            perform_load_session(&g_ui, &state, &model);
+        } else if (strcmp(ascii_cmd, "/bench") == 0) {
+            run_on_device_bench(&model, &state, &tok, &g_ui);
         } else if (strcmp(ascii_cmd, "/clear") == 0) {
             reset_kv_cache(&state, &model.cfg);
             reset_turn_anchor();
@@ -3803,8 +4726,32 @@ int main(int argc, char **argv) {
                 } else {
                     run_direct_plot(&tok, &g_ui, cmd, plot_e);
                 }
+            } else if (starts_with_kw_ci(expr, "bin") || starts_with_kw_ci(expr, "hex") ||
+                       starts_with_kw_ci(expr, "dec") || starts_with_kw_ci(expr, "oct")) {
+                char *val_p = trim_whitespace(expr + 3);
+                char bkw[4] = { expr[0], expr[1], expr[2], '\0' };
+                if (val_p[0] == '\0') {
+                    ui_add_msg(&g_ui, 1, "Usage: = bin|hex|dec|oct <integer>");
+                    ui_render(&g_ui);
+                } else {
+                    run_base_convert(&tok, &g_ui, cmd, bkw, val_p);
+                }
             } else {
                 run_direct_calc(&tok, &g_ui, cmd, expr);
+            }
+        } else if (starts_with_kw_ci(ascii_cmd, "bin") || starts_with_kw_ci(ascii_cmd, "hex") ||
+                   starts_with_kw_ci(ascii_cmd, "dec") || starts_with_kw_ci(ascii_cmd, "oct") ||
+                   starts_with_kw_ci(ascii_cmd, "/bin") || starts_with_kw_ci(ascii_cmd, "/hex") ||
+                   starts_with_kw_ci(ascii_cmd, "/dec") || starts_with_kw_ci(ascii_cmd, "/oct")) {
+            size_t off = (ascii_cmd[0] == '/') ? 4u : 3u;
+            const char *kwp = (ascii_cmd[0] == '/') ? (ascii_cmd + 1) : ascii_cmd;
+            char bkw[4] = { kwp[0], kwp[1], kwp[2], '\0' };
+            char *val_p = trim_whitespace(ascii_cmd + off);
+            if (val_p[0] == '\0') {
+                ui_add_msg(&g_ui, 1, "Usage: bin|hex|dec|oct <integer>");
+                ui_render(&g_ui);
+            } else {
+                run_base_convert(&tok, &g_ui, cmd, bkw, val_p);
             }
         } else if (starts_with_kw_ci(ascii_cmd, "cas") || starts_with_kw_ci(ascii_cmd, "/cas")) {
             size_t off = (ascii_cmd[0] == '/') ? 4u : 3u;
@@ -3852,5 +4799,45 @@ int main(int argc, char **argv) {
     free_model(&model);
     ui_shutdown(&g_ui);
     return 0;
+}
+
+static int l_nspire_llm_run(lua_State *L) {
+    int fn_idx = (lua_gettop(L) >= 1 && lua_type(L, 1) == LUA_TFUNCTION) ? 1 : 0;
+    const char *probe = (lua_gettop(L) >= 2 && lua_isstring(L, 2))
+                        ? lua_tolstring(L, 2, NULL) : NULL;
+    int saved_intmask = TCT_Local_Control_Interrupts(-1);
+    volatile uint32_t *cursorctrl = (volatile uint32_t *)0xC0000C00;
+    uint32_t saved_cursor = 0;
+    if (is_cx2) {
+        saved_cursor = *cursorctrl;
+        *cursorctrl &= ~1u;
+    }
+    cas_set_lua_state(L, fn_idx, 1, saved_intmask, probe);
+    (void)run_nspire_llm_app();
+    cas_set_lua_state(NULL, 0, 0, 0, NULL);
+    if (is_cx2) {
+        *cursorctrl = saved_cursor;
+    }
+    wait_no_key_pressed();
+    TCT_Local_Control_Interrupts(saved_intmask);
+    return 0;
+}
+
+static const luaL_reg nspire_llm_lualib[] = {
+    {"run", l_nspire_llm_run},
+    {NULL, NULL}
+};
+
+int main(int argc, char **argv) {
+    init_app_dir((argc > 0 && argv) ? argv[0] : NULL);
+    if (nl_hassyscall(nl_lua_getstate)) {
+        lua_State *L = nl_lua_getstate();
+        if (L != NULL) {
+            luaL_register(L, "nspire_llm", nspire_llm_lualib);
+            /* Skip cleanup on exit so this luaext module stays resident. */
+            _exit(0);
+        }
+    }
+    return run_nspire_llm_app();
 }
 #endif /* NSPIRE_HOST_TEST */

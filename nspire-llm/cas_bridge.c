@@ -631,7 +631,7 @@ typedef struct {
     int     right;
 } SymNode;
 
-#define SYM_POOL_MAX 384
+#define SYM_POOL_MAX 768
 
 typedef struct {
     SymNode nodes[SYM_POOL_MAX];
@@ -1111,6 +1111,212 @@ static void sym_format(const SymPool *sp, int id, int parent_prec, char *buf, si
     if (need_parens) sym_append(buf, cap, pos, ")");
 }
 
+/* =========================================================================
+ * Algebraic Simplifier (negation distribution + like-term cancellation)
+ * ========================================================================= */
+
+static int sym_equal(const SymPool *sp, int a, int b) {
+    if (a < 0 || b < 0) return (a == b);
+    if (a == b) return 1;
+    const SymNode *na = &sp->nodes[a];
+    const SymNode *nb = &sp->nodes[b];
+    if (na->kind != nb->kind) return 0;
+    switch (na->kind) {
+    case SYM_NUM:
+        return fabs(na->num - nb->num) < 1e-10;
+    case SYM_VAR:
+        return strcmp(na->var, nb->var) == 0;
+    case SYM_NEG:
+    case SYM_SIN: case SYM_COS: case SYM_TAN:
+    case SYM_EXP: case SYM_LN:  case SYM_SQRT:
+    case SYM_ABS: case SYM_ATAN:
+        return sym_equal(sp, na->left, nb->left);
+    case SYM_SUB:
+    case SYM_DIV:
+    case SYM_POW:
+        return sym_equal(sp, na->left, nb->left) && sym_equal(sp, na->right, nb->right);
+    case SYM_ADD:
+    case SYM_MUL:
+        return (sym_equal(sp, na->left, nb->left) && sym_equal(sp, na->right, nb->right)) ||
+               (sym_equal(sp, na->left, nb->right) && sym_equal(sp, na->right, nb->left));
+    default:
+        return 0;
+    }
+}
+
+static int sym_distribute_neg(SymPool *sp, int id) {
+    if (id < 0 || sp->err) return -1;
+    const SymNode n = sp->nodes[id];
+    if (n.kind == SYM_ADD) {
+        return sym_add(sp, sym_distribute_neg(sp, n.left), sym_distribute_neg(sp, n.right));
+    }
+    if (n.kind == SYM_SUB) {
+        return sym_add(sp, sym_distribute_neg(sp, n.left), n.right);
+    }
+    return sym_neg(sp, id);
+}
+
+static void sym_split_coeff(const SymPool *sp, int id, double *out_coeff, int *out_base) {
+    if (id < 0) {
+        *out_coeff = 0.0;
+        *out_base = -1;
+        return;
+    }
+    const SymNode *n = &sp->nodes[id];
+    if (n->kind == SYM_NUM) {
+        *out_coeff = n->num;
+        *out_base = -1;
+        return;
+    }
+    if (n->kind == SYM_NEG) {
+        sym_split_coeff(sp, n->left, out_coeff, out_base);
+        *out_coeff = -(*out_coeff);
+        return;
+    }
+    if (n->kind == SYM_MUL && n->left >= 0 && sp->nodes[n->left].kind == SYM_NUM) {
+        sym_split_coeff(sp, n->right, out_coeff, out_base);
+        *out_coeff *= sp->nodes[n->left].num;
+        return;
+    }
+    *out_coeff = 1.0;
+    *out_base = id;
+}
+
+static int sym_simplify(SymPool *sp, int id);
+
+#define SYM_MAX_SUMMANDS 32
+
+static void sym_collect_summands(SymPool *sp, int id, double sign,
+                                 double *coeffs, int *bases, int *n_terms) {
+    if (id < 0 || sp->err) return;
+    const SymNode n = sp->nodes[id];
+    if (n.kind == SYM_ADD) {
+        sym_collect_summands(sp, n.left, sign, coeffs, bases, n_terms);
+        sym_collect_summands(sp, n.right, sign, coeffs, bases, n_terms);
+        return;
+    }
+    if (n.kind == SYM_SUB) {
+        sym_collect_summands(sp, n.left, sign, coeffs, bases, n_terms);
+        sym_collect_summands(sp, n.right, -sign, coeffs, bases, n_terms);
+        return;
+    }
+    if (n.kind == SYM_NEG) {
+        sym_collect_summands(sp, n.left, -sign, coeffs, bases, n_terms);
+        return;
+    }
+    double c = 1.0;
+    int base = id;
+    sym_split_coeff(sp, id, &c, &base);
+    c *= sign;
+    if (fabs(c) < 1e-12) return;
+
+    for (int i = 0; i < *n_terms; i++) {
+        if ((bases[i] == -1 && base == -1) ||
+            (bases[i] >= 0 && base >= 0 && sym_equal(sp, bases[i], base))) {
+            coeffs[i] += c;
+            return;
+        }
+    }
+    if (*n_terms < SYM_MAX_SUMMANDS) {
+        coeffs[*n_terms] = c;
+        bases[*n_terms] = base;
+        (*n_terms)++;
+    }
+}
+
+static int sym_rebuild_from_summands(SymPool *sp, const double *coeffs, const int *bases, int n_terms) {
+    int acc = -1;
+    for (int i = 0; i < n_terms; i++) {
+        double c = coeffs[i];
+        if (fabs(c) < 1e-11) continue;
+        int term = -1;
+        if (bases[i] == -1) {
+            term = sym_num(sp, c);
+        } else if (fabs(c - 1.0) < 1e-11) {
+            term = bases[i];
+        } else if (fabs(c + 1.0) < 1e-11) {
+            term = sym_neg(sp, bases[i]);
+        } else {
+            term = sym_mul(sp, sym_num(sp, c), bases[i]);
+        }
+        if (acc < 0) {
+            acc = term;
+        } else if (c < 0.0 && bases[i] >= 0) {
+            double ac = -c;
+            int pos_term = (fabs(ac - 1.0) < 1e-11) ? bases[i] : sym_mul(sp, sym_num(sp, ac), bases[i]);
+            acc = sym_sub(sp, acc, pos_term);
+        } else if (c < 0.0 && bases[i] == -1) {
+            acc = sym_sub(sp, acc, sym_num(sp, -c));
+        } else {
+            acc = sym_add(sp, acc, term);
+        }
+    }
+    return (acc < 0) ? sym_num(sp, 0.0) : acc;
+}
+
+static int sym_simplify(SymPool *sp, int id) {
+    if (id < 0 || sp->err) return -1;
+    const SymNode n = sp->nodes[id];
+    switch (n.kind) {
+    case SYM_NUM:
+    case SYM_VAR:
+        return id;
+    case SYM_NEG: {
+        int sub = sym_simplify(sp, n.left);
+        if (sub < 0 || sp->err) return -1;
+        SymKind sk = sp->nodes[sub].kind;
+        if (sk == SYM_ADD || sk == SYM_SUB) {
+            int dist = sym_distribute_neg(sp, sub);
+            return sym_simplify(sp, dist);
+        }
+        return sym_neg(sp, sub);
+    }
+    case SYM_ADD:
+    case SYM_SUB: {
+        int l = sym_simplify(sp, n.left);
+        int r = sym_simplify(sp, n.right);
+        if (l < 0 || r < 0 || sp->err) return -1;
+        int combined = (n.kind == SYM_ADD) ? sym_add(sp, l, r) : sym_sub(sp, l, r);
+        if (combined < 0 || sp->err) return -1;
+        if (sp->nodes[combined].kind != SYM_ADD &&
+            sp->nodes[combined].kind != SYM_SUB &&
+            sp->nodes[combined].kind != SYM_NEG) {
+            return combined;
+        }
+        double coeffs[SYM_MAX_SUMMANDS];
+        int bases[SYM_MAX_SUMMANDS];
+        int n_terms = 0;
+        sym_collect_summands(sp, combined, 1.0, coeffs, bases, &n_terms);
+        return sym_rebuild_from_summands(sp, coeffs, bases, n_terms);
+    }
+    case SYM_MUL: {
+        int l = sym_simplify(sp, n.left);
+        int r = sym_simplify(sp, n.right);
+        return sym_mul(sp, l, r);
+    }
+    case SYM_DIV: {
+        int l = sym_simplify(sp, n.left);
+        int r = sym_simplify(sp, n.right);
+        return sym_div(sp, l, r);
+    }
+    case SYM_POW: {
+        int l = sym_simplify(sp, n.left);
+        int r = sym_simplify(sp, n.right);
+        return sym_pow(sp, l, r);
+    }
+    case SYM_SIN: case SYM_COS: case SYM_TAN:
+    case SYM_EXP: case SYM_LN:  case SYM_SQRT:
+    case SYM_ABS: case SYM_ATAN: {
+        int sub = sym_simplify(sp, n.left);
+        if (sub < 0 || sp->err) return -1;
+        if (sub == n.left) return id;
+        return sym_alloc(sp, n.kind, sub, -1, 0.0, NULL);
+    }
+    default:
+        return id;
+    }
+}
+
 /* Match linear inner `a*var + b` inside trig/exp for elementary symbolic integration. */
 static int sym_match_linear(const SymPool *sp, int id, const char *var, double *a, double *b) {
     if (id < 0) return 0;
@@ -1344,6 +1550,177 @@ static void sym_flatten_mul(const SymPool *sp, int id, int *factors, int *n_fact
 
 static int sym_integrate(SymPool *sp, int id, const char *var);
 
+/* =========================================================================
+ * Trig-Ratio, Secant/Cosecant & Trig-Power Integration Helpers
+ * ========================================================================= */
+
+static int sym_match_same_linear(double a1, double b1, double a2, double b2) {
+    return fabs(a1 - a2) < 1e-10 && fabs(b1 - b2) < 1e-10;
+}
+
+static int sym_match_trig_pow(const SymPool *sp, int id, const char *var,
+                              SymKind *out_kind, int *out_arg,
+                              double *out_a, double *out_b, int *out_exp) {
+    if (id < 0) return 0;
+    const SymNode *n = &sp->nodes[id];
+    if (n->kind == SYM_SIN || n->kind == SYM_COS || n->kind == SYM_TAN) {
+        double a = 0.0, b = 0.0;
+        if (sym_match_linear(sp, n->left, var, &a, &b) && fabs(a) > 1e-11) {
+            if (out_kind) *out_kind = n->kind;
+            if (out_arg)  *out_arg  = n->left;
+            if (out_a)    *out_a    = a;
+            if (out_b)    *out_b    = b;
+            if (out_exp)  *out_exp  = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (n->kind == SYM_POW && n->left >= 0 && n->right >= 0 &&
+        sp->nodes[n->right].kind == SYM_NUM) {
+        double p = sp->nodes[n->right].num;
+        if (p >= 1.0 && p <= 6.0 && fabs(p - round(p)) < 1e-10) {
+            const SymNode *base = &sp->nodes[n->left];
+            if (base->kind == SYM_SIN || base->kind == SYM_COS || base->kind == SYM_TAN) {
+                double a = 0.0, b = 0.0;
+                if (sym_match_linear(sp, base->left, var, &a, &b) && fabs(a) > 1e-11) {
+                    if (out_kind) *out_kind = base->kind;
+                    if (out_arg)  *out_arg  = base->left;
+                    if (out_a)    *out_a    = a;
+                    if (out_b)    *out_b    = b;
+                    if (out_exp)  *out_exp  = (int)round(p);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int sym_split_const_factor(SymPool *sp, int id, const char *var,
+                                  int *out_core, double *out_k, int *out_has_k,
+                                  int *out_sym_k) {
+    if (id < 0) return 0;
+    int cur = id;
+    double k = 1.0;
+    int has_k = 1;
+    int sym_k = -1;
+    while (cur >= 0) {
+        const SymNode *n = &sp->nodes[cur];
+        if (n->kind == SYM_NEG) {
+            k = -k;
+            cur = n->left;
+            continue;
+        }
+        if (n->kind == SYM_MUL) {
+            if (!sym_has_var(sp, n->left, var)) {
+                if (sp->nodes[n->left].kind == SYM_NUM && has_k) {
+                    k *= sp->nodes[n->left].num;
+                } else {
+                    if (has_k && fabs(k - 1.0) >= 1e-11) {
+                        sym_k = (sym_k < 0) ? sym_num(sp, k) : sym_mul(sp, sym_num(sp, k), sym_k);
+                        k = 1.0;
+                    }
+                    has_k = 0;
+                    sym_k = (sym_k < 0) ? n->left : sym_mul(sp, sym_k, n->left);
+                }
+                cur = n->right;
+                continue;
+            }
+            if (!sym_has_var(sp, n->right, var)) {
+                if (sp->nodes[n->right].kind == SYM_NUM && has_k) {
+                    k *= sp->nodes[n->right].num;
+                } else {
+                    if (has_k && fabs(k - 1.0) >= 1e-11) {
+                        sym_k = (sym_k < 0) ? sym_num(sp, k) : sym_mul(sp, sym_num(sp, k), sym_k);
+                        k = 1.0;
+                    }
+                    has_k = 0;
+                    sym_k = (sym_k < 0) ? n->right : sym_mul(sp, sym_k, n->right);
+                }
+                cur = n->left;
+                continue;
+            }
+        }
+        break;
+    }
+    *out_core = cur;
+    *out_k = k;
+    *out_has_k = has_k;
+    *out_sym_k = sym_k;
+    return 1;
+}
+
+static int sym_make_int_sec(SymPool *sp, int arg, double a) {
+    int s = sym_alloc(sp, SYM_SIN, arg, -1, 0.0, NULL);
+    int c = sym_alloc(sp, SYM_COS, arg, -1, 0.0, NULL);
+    int ratio = sym_div(sp, sym_add(sp, sym_num(sp, 1.0), s), c);
+    int ln_abs = sym_alloc(sp, SYM_LN,
+                           sym_alloc(sp, SYM_ABS, ratio, -1, 0.0, NULL),
+                           -1, 0.0, NULL);
+    if (fabs(a - 1.0) < 1e-11) return ln_abs;
+    return sym_div(sp, ln_abs, sym_num(sp, a));
+}
+
+static int sym_make_int_csc(SymPool *sp, int arg, double a) {
+    int c = sym_alloc(sp, SYM_COS, arg, -1, 0.0, NULL);
+    int s = sym_alloc(sp, SYM_SIN, arg, -1, 0.0, NULL);
+    int ratio = sym_div(sp, sym_sub(sp, sym_num(sp, 1.0), c), s);
+    int ln_abs = sym_alloc(sp, SYM_LN,
+                           sym_alloc(sp, SYM_ABS, ratio, -1, 0.0, NULL),
+                           -1, 0.0, NULL);
+    if (fabs(a - 1.0) < 1e-11) return ln_abs;
+    return sym_div(sp, ln_abs, sym_num(sp, a));
+}
+
+static int sym_try_integrate_trig_pair(SymPool *sp, const char *var,
+                                       int f0, int f1,
+                                       int scalar_id, int has_num_scalar,
+                                       double scalar_val) {
+    SymKind k0 = SYM_NUM, k1 = SYM_NUM;
+    int arg0 = -1, arg1 = -1, e0 = 0, e1 = 0;
+    double a0 = 0.0, b0 = 0.0, a1 = 0.0, b1 = 0.0;
+    if (!sym_match_trig_pow(sp, f0, var, &k0, &arg0, &a0, &b0, &e0) ||
+        !sym_match_trig_pow(sp, f1, var, &k1, &arg1, &a1, &b1, &e1)) {
+        return -1;
+    }
+    if (!sym_match_same_linear(a0, b0, a1, b1)) {
+        return -1;
+    }
+    if (k0 == SYM_SIN && k1 == SYM_COS && e1 == 1 && e0 >= 1) {
+        int s = sym_alloc(sp, SYM_SIN, arg0, -1, 0.0, NULL);
+        int spow = sym_pow(sp, s, sym_num(sp, (double)(e0 + 1)));
+        return sym_apply_scalar_over_den(sp, scalar_id, has_num_scalar, scalar_val,
+                                         spow, a0 * (double)(e0 + 1));
+    }
+    if (k1 == SYM_SIN && k0 == SYM_COS && e0 == 1 && e1 >= 1) {
+        int s = sym_alloc(sp, SYM_SIN, arg1, -1, 0.0, NULL);
+        int spow = sym_pow(sp, s, sym_num(sp, (double)(e1 + 1)));
+        return sym_apply_scalar_over_den(sp, scalar_id, has_num_scalar, scalar_val,
+                                         spow, a1 * (double)(e1 + 1));
+    }
+    if (k0 == SYM_COS && k1 == SYM_SIN && e1 == 1 && e0 >= 1) {
+        int c = sym_alloc(sp, SYM_COS, arg0, -1, 0.0, NULL);
+        int cpow = sym_pow(sp, c, sym_num(sp, (double)(e0 + 1)));
+        if (has_num_scalar) {
+            return sym_apply_scalar_over_den(sp, scalar_id, 1, -scalar_val,
+                                             cpow, a0 * (double)(e0 + 1));
+        }
+        return sym_apply_scalar_over_den(sp, scalar_id, 0, 1.0,
+                                         sym_neg(sp, cpow), a0 * (double)(e0 + 1));
+    }
+    if (k1 == SYM_COS && k0 == SYM_SIN && e0 == 1 && e1 >= 1) {
+        int c = sym_alloc(sp, SYM_COS, arg1, -1, 0.0, NULL);
+        int cpow = sym_pow(sp, c, sym_num(sp, (double)(e1 + 1)));
+        if (has_num_scalar) {
+            return sym_apply_scalar_over_den(sp, scalar_id, 1, -scalar_val,
+                                             cpow, a1 * (double)(e1 + 1));
+        }
+        return sym_apply_scalar_over_den(sp, scalar_id, 0, 1.0,
+                                         sym_neg(sp, cpow), a1 * (double)(e1 + 1));
+    }
+    return -1;
+}
+
 static int sym_integrate_mul(SymPool *sp, int id, const char *var) {
     int factors[16];
     int nf = 0;
@@ -1370,6 +1747,7 @@ static int sym_integrate_mul(SymPool *sp, int id, const char *var) {
     double scalar_val = 1.0;
     int poly_pow = 0;
     int trans_id = -1;
+    int trans_id2 = -1;
 
     for (int i = 0; i < nf; i++) {
         int fid = factors[i];
@@ -1397,10 +1775,24 @@ static int sym_integrate_mul(SymPool *sp, int id, const char *var) {
             poly_pow += (int)round(sp->nodes[fn->right].num);
         } else if (trans_id < 0) {
             trans_id = fid;
+        } else if (trans_id2 < 0) {
+            trans_id2 = fid;
         } else {
             sp->err = 1;
             return -1;
         }
+    }
+
+    if (trans_id2 >= 0) {
+        if (poly_pow == 0) {
+            int tp = sym_try_integrate_trig_pair(sp, var, trans_id, trans_id2,
+                                                 scalar_id, has_num_scalar, scalar_val);
+            if (tp >= 0) {
+                return tp;
+            }
+        }
+        sp->err = 1;
+        return -1;
     }
 
     if (poly_pow > 5) { sp->err = 1; return -1; }
@@ -1420,6 +1812,37 @@ static int sym_integrate_mul(SymPool *sp, int id, const char *var) {
 
     const SymNode *tn = &sp->nodes[trans_id];
     double a = 0.0, b = 0.0;
+
+    if (poly_pow == 1) {
+        double qa = 0.0, qb = 0.0, qc = 0.0;
+        if ((tn->kind == SYM_EXP || tn->kind == SYM_SIN || tn->kind == SYM_COS) &&
+            sym_match_quad_terms(sp, tn->left, var, &qa, &qb, &qc) &&
+            fabs(qb) < 1e-10 && fabs(qa) > 1e-11) {
+            if (tn->kind == SYM_EXP) {
+                return sym_apply_scalar_over_den(sp, scalar_id, has_num_scalar, scalar_val,
+                                                 trans_id, 2.0 * qa);
+            }
+            if (tn->kind == SYM_SIN) {
+                int c_id = sym_alloc(sp, SYM_COS, tn->left, -1, 0.0, NULL);
+                if (has_num_scalar) {
+                    return sym_apply_scalar_over_den(sp, scalar_id, 1, -scalar_val,
+                                                     c_id, 2.0 * qa);
+                }
+                return sym_apply_scalar_over_den(sp, scalar_id, 0, 1.0,
+                                                 sym_neg(sp, c_id), 2.0 * qa);
+            }
+            int s_id = sym_alloc(sp, SYM_SIN, tn->left, -1, 0.0, NULL);
+            return sym_apply_scalar_over_den(sp, scalar_id, has_num_scalar, scalar_val,
+                                             s_id, 2.0 * qa);
+        }
+        if (tn->kind == SYM_POW && sp->nodes[tn->left].kind == SYM_VAR &&
+            strcmp(sp->nodes[tn->left].var, "e") == 0 &&
+            sym_match_quad_terms(sp, tn->right, var, &qa, &qb, &qc) &&
+            fabs(qb) < 1e-10 && fabs(qa) > 1e-11) {
+            return sym_apply_scalar_over_den(sp, scalar_id, has_num_scalar, scalar_val,
+                                             trans_id, 2.0 * qa);
+        }
+    }
 
     if (tn->kind == SYM_SIN || tn->kind == SYM_COS) {
         if (sym_match_linear(sp, tn->left, var, &a, &b) && fabs(a) > 1e-11) {
@@ -1472,6 +1895,26 @@ static int sym_integrate(SymPool *sp, int id, const char *var) {
         }
         if (!sym_has_var(sp, n.left, var)) {
             double a = 0.0, b = 0.0;
+            SymKind dk = SYM_NUM;
+            int darg = -1, de = 0;
+            double da = 0.0, db = 0.0;
+            if (sym_match_trig_pow(sp, n.right, var, &dk, &darg, &da, &db, &de)) {
+                if (dk == SYM_COS && de == 1) {
+                    return sym_mul(sp, n.left, sym_make_int_sec(sp, darg, da));
+                }
+                if (dk == SYM_SIN && de == 1) {
+                    return sym_mul(sp, n.left, sym_make_int_csc(sp, darg, da));
+                }
+                if (dk == SYM_COS && de == 2) {
+                    int t = sym_alloc(sp, SYM_TAN, darg, -1, 0.0, NULL);
+                    return sym_div(sp, sym_mul(sp, n.left, t), sym_num(sp, da));
+                }
+                if (dk == SYM_SIN && de == 2) {
+                    int c = sym_alloc(sp, SYM_COS, darg, -1, 0.0, NULL);
+                    int s = sym_alloc(sp, SYM_SIN, darg, -1, 0.0, NULL);
+                    return sym_neg(sp, sym_div(sp, sym_mul(sp, n.left, c), sym_mul(sp, sym_num(sp, da), s)));
+                }
+            }
             if (sym_match_linear(sp, n.right, var, &a, &b) && fabs(a) > 1e-11) {
                 int ln_abs = sym_alloc(sp, SYM_LN,
                                        sym_alloc(sp, SYM_ABS, n.right, -1, 0.0, NULL),
@@ -1507,11 +1950,119 @@ static int sym_integrate(SymPool *sp, int id, const char *var) {
                 double np = 1.0 - p;
                 return sym_div(sp, sym_mul(sp, n.left, sym_pow(sp, sym_var(sp, var), sym_num(sp, np))), sym_num(sp, np));
             }
+        } else {
+            /* Trig-ratio rules (Pythagorean & sec/csc powers) with optional constant factors. */
+            {
+                int lcore = -1, rcore = -1, lsym = -1, rsym = -1;
+                double lk = 1.0, rk = 1.0;
+                int lhk = 1, rhk = 1;
+                sym_split_const_factor(sp, n.left, var, &lcore, &lk, &lhk, &lsym);
+                sym_split_const_factor(sp, n.right, var, &rcore, &rk, &rhk, &rsym);
+                SymKind nk = SYM_NUM, dk = SYM_NUM;
+                int narg = -1, darg = -1, ne = 0, de = 0;
+                double na = 0.0, nb = 0.0, da = 0.0, db = 0.0;
+                if (sym_match_trig_pow(sp, lcore, var, &nk, &narg, &na, &nb, &ne) &&
+                    sym_match_trig_pow(sp, rcore, var, &dk, &darg, &da, &db, &de) &&
+                    sym_match_same_linear(na, nb, da, db)) {
+                    int base_int = -1;
+                    if (nk == SYM_SIN && ne == 2 && dk == SYM_COS && de == 1) {
+                        int sec_i = sym_make_int_sec(sp, narg, 1.0);
+                        int s = sym_alloc(sp, SYM_SIN, narg, -1, 0.0, NULL);
+                        base_int = sym_div(sp, sym_sub(sp, sec_i, s), sym_num(sp, na));
+                    } else if (nk == SYM_COS && ne == 2 && dk == SYM_SIN && de == 1) {
+                        int csc_i = sym_make_int_csc(sp, narg, 1.0);
+                        int c = sym_alloc(sp, SYM_COS, narg, -1, 0.0, NULL);
+                        base_int = sym_div(sp, sym_add(sp, csc_i, c), sym_num(sp, na));
+                    } else if (nk == SYM_SIN && ne == 1 && dk == SYM_COS && de >= 2) {
+                        int c = sym_alloc(sp, SYM_COS, narg, -1, 0.0, NULL);
+                        int cpow = (de == 2) ? c : sym_pow(sp, c, sym_num(sp, (double)(de - 1)));
+                        base_int = sym_div(sp, sym_num(sp, 1.0),
+                                           sym_mul(sp, sym_num(sp, na * (double)(de - 1)), cpow));
+                    } else if (nk == SYM_COS && ne == 1 && dk == SYM_SIN && de >= 2) {
+                        int s = sym_alloc(sp, SYM_SIN, narg, -1, 0.0, NULL);
+                        int spow = (de == 2) ? s : sym_pow(sp, s, sym_num(sp, (double)(de - 1)));
+                        base_int = sym_neg(sp, sym_div(sp, sym_num(sp, 1.0),
+                                                       sym_mul(sp, sym_num(sp, na * (double)(de - 1)), spow)));
+                    }
+                    if (base_int >= 0) {
+                        if (lhk && rhk && fabs(rk) > 1e-11) {
+                            return sym_mul(sp, sym_num(sp, lk / rk), base_int);
+                        }
+                        int ln_node = lhk ? sym_num(sp, lk) : lsym;
+                        int dn_node = rhk ? sym_num(sp, rk) : rsym;
+                        return sym_mul(sp, sym_div(sp, ln_node, dn_node), base_int);
+                    }
+                }
+            }
+            /* Logarithmic derivative rule: integral(k * f'(x) / f(x)) dx = k * ln(abs(f(x))). */
+            int saved_count = sp->count;
+            int saved_err = sp->err;
+            int d_den = sym_diff(sp, n.right, var);
+            if (!sp->err && d_den >= 0) {
+                static const double probes[5] = {-1.7, -0.43, 0.37, 1.13, 2.29};
+                int n_ok = 0;
+                int consistent = 1;
+                double k_ref = 0.0;
+                for (int pi = 0; pi < 5; pi++) {
+                    int e1 = 0, e2 = 0;
+                    double num_v = sym_eval_ast(sp, n.left, var, probes[pi], &e1);
+                    double den_v = sym_eval_ast(sp, d_den, var, probes[pi], &e2);
+                    if (e1 || e2 || !isfinite(num_v) || !isfinite(den_v) || fabs(den_v) < 1e-9) {
+                        continue;
+                    }
+                    double ratio = num_v / den_v;
+                    if (!isfinite(ratio)) {
+                        consistent = 0;
+                        break;
+                    }
+                    if (n_ok == 0) {
+                        k_ref = ratio;
+                    } else if (fabs(ratio - k_ref) > 1e-7 * (1.0 + fabs(k_ref))) {
+                        consistent = 0;
+                        break;
+                    }
+                    n_ok++;
+                }
+                if (consistent && n_ok >= 3 && fabs(k_ref) > 1e-11) {
+                    int ln_abs = sym_alloc(sp, SYM_LN,
+                                           sym_alloc(sp, SYM_ABS, n.right, -1, 0.0, NULL),
+                                           -1, 0.0, NULL);
+                    for (int q = 1; q <= 12; q++) {
+                        double pq = k_ref * (double)q;
+                        double rp = round(pq);
+                        if (fabs(pq - rp) < 1e-8) {
+                            return sym_apply_scalar_over_den(sp, -1, 1, rp, ln_abs, (double)q);
+                        }
+                    }
+                    return sym_mul(sp, sym_num(sp, k_ref), ln_abs);
+                }
+            }
+            sp->count = saved_count;
+            sp->err = saved_err;
         }
         sp->err = 1;
         return -1;
     case SYM_POW: {
         double a = 0.0, b = 0.0;
+        SymKind tk = SYM_NUM;
+        int targ = -1, te = 0;
+        double ta = 0.0, tb = 0.0;
+        if (sym_match_trig_pow(sp, id, var, &tk, &targ, &ta, &tb, &te) && te == 2) {
+            if (tk == SYM_SIN) {
+                int s = sym_alloc(sp, SYM_SIN, targ, -1, 0.0, NULL);
+                int c = sym_alloc(sp, SYM_COS, targ, -1, 0.0, NULL);
+                return sym_div(sp, sym_sub(sp, targ, sym_mul(sp, s, c)), sym_num(sp, 2.0 * ta));
+            }
+            if (tk == SYM_COS) {
+                int s = sym_alloc(sp, SYM_SIN, targ, -1, 0.0, NULL);
+                int c = sym_alloc(sp, SYM_COS, targ, -1, 0.0, NULL);
+                return sym_div(sp, sym_add(sp, targ, sym_mul(sp, s, c)), sym_num(sp, 2.0 * ta));
+            }
+            if (tk == SYM_TAN) {
+                int t = sym_alloc(sp, SYM_TAN, targ, -1, 0.0, NULL);
+                return sym_div(sp, sym_sub(sp, t, targ), sym_num(sp, ta));
+            }
+        }
         if (!sym_has_var(sp, n.right, var) && sym_match_linear(sp, n.left, var, &a, &b) && fabs(a) > 1e-11) {
             int ep_err = 0;
             double p = sym_eval_ast(sp, n.right, var, 0.0, &ep_err);
@@ -1566,6 +2117,18 @@ static int sym_integrate(SymPool *sp, int id, const char *var) {
         if (sym_match_linear(sp, n.left, var, &a, &b) && fabs(a) > 1e-11) {
             int s = sym_alloc(sp, SYM_SIN, n.left, -1, 0.0, NULL);
             return sym_div(sp, s, sym_num(sp, a));
+        }
+        sp->err = 1;
+        return -1;
+    }
+    case SYM_TAN: {
+        double a = 0.0, b = 0.0;
+        if (sym_match_linear(sp, n.left, var, &a, &b) && fabs(a) > 1e-11) {
+            int c = sym_alloc(sp, SYM_COS, n.left, -1, 0.0, NULL);
+            int ln_abs = sym_alloc(sp, SYM_LN,
+                                   sym_alloc(sp, SYM_ABS, c, -1, 0.0, NULL),
+                                   -1, 0.0, NULL);
+            return sym_neg(sp, sym_div(sp, ln_abs, sym_num(sp, a)));
         }
         sp->err = 1;
         return -1;
@@ -2007,7 +2570,7 @@ static int eval_solve_cmd(const char *lhs_rhs, const char *var, char *out_buf, s
 }
 
 /* =========================================================================
- * Argument Splitter & Command Dispatcher for Embedded Symbolic C CAS
+ * Argument Splitter, Limits, 2x2 Linear Systems & Embedded C CAS Dispatch
  * ========================================================================= */
 
 static int split_top_args(const char *s, char out_args[4][192], int max_args) {
@@ -2015,9 +2578,9 @@ static int split_top_args(const char *s, char out_args[4][192], int max_args) {
     int depth = 0;
     const char *start = s;
     for (const char *p = s; ; p++) {
-        if (*p == '(') {
+        if (*p == '(' || *p == '{') {
             depth++;
-        } else if (*p == ')') {
+        } else if (*p == ')' || *p == '}') {
             if (depth > 0) depth--;
         } else if ((*p == ',' && depth == 0) || *p == '\0') {
             if (count < max_args) {
@@ -2038,6 +2601,291 @@ static int split_top_args(const char *s, char out_args[4][192], int max_args) {
     return count;
 }
 
+static void strip_braces_inplace(char *s) {
+    size_t n = strlen(s);
+    if (n >= 2 && s[0] == '{' && s[n - 1] == '}') {
+        memmove(s, s + 1, n - 2);
+        s[n - 2] = '\0';
+        char *t = trim_ascii_inplace(s);
+        if (t != s) memmove(s, t, strlen(t) + 1);
+    }
+}
+
+static int find_and_sep_ci(const char *s, size_t *out_pos, size_t *out_len) {
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (s[i] == ';') {
+            *out_pos = i;
+            *out_len = 1;
+            return 1;
+        }
+    }
+    size_t slen = strlen(s);
+    for (size_t i = 0; i + 5 <= slen; i++) {
+        if (isspace((unsigned char)s[i]) &&
+            tolower((unsigned char)s[i + 1]) == 'a' &&
+            tolower((unsigned char)s[i + 2]) == 'n' &&
+            tolower((unsigned char)s[i + 3]) == 'd' &&
+            isspace((unsigned char)s[i + 4])) {
+            *out_pos = i;
+            *out_len = 5;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static double sym_eval_ast2(const SymPool *sp, int id, const char *v1, double x1,
+                            const char *v2, double x2, int *err) {
+    if (id < 0 || *err) { *err = 1; return 0.0; }
+    const SymNode *n = &sp->nodes[id];
+    double l = 0.0, r = 0.0;
+    switch (n->kind) {
+    case SYM_NUM: return n->num;
+    case SYM_VAR:
+        if (strcmp(n->var, v1) == 0) return x1;
+        if (strcmp(n->var, v2) == 0) return x2;
+        if (ident_eq_ci(n->var, strlen(n->var), "pi")) return M_PI;
+        if (ident_eq_ci(n->var, strlen(n->var), "e"))  return M_E;
+        *err = 1;
+        return 0.0;
+    case SYM_NEG: return -sym_eval_ast2(sp, n->left, v1, x1, v2, x2, err);
+    case SYM_ADD:
+        l = sym_eval_ast2(sp, n->left, v1, x1, v2, x2, err);
+        r = sym_eval_ast2(sp, n->right, v1, x1, v2, x2, err);
+        return l + r;
+    case SYM_SUB:
+        l = sym_eval_ast2(sp, n->left, v1, x1, v2, x2, err);
+        r = sym_eval_ast2(sp, n->right, v1, x1, v2, x2, err);
+        return l - r;
+    case SYM_MUL:
+        l = sym_eval_ast2(sp, n->left, v1, x1, v2, x2, err);
+        r = sym_eval_ast2(sp, n->right, v1, x1, v2, x2, err);
+        return l * r;
+    case SYM_DIV:
+        l = sym_eval_ast2(sp, n->left, v1, x1, v2, x2, err);
+        r = sym_eval_ast2(sp, n->right, v1, x1, v2, x2, err);
+        if (fabs(r) < 1e-14) { *err = 2; return 0.0; }
+        return l / r;
+    default:
+        *err = 1;
+        return 0.0;
+    }
+}
+
+static int parse_linear_eq_2var(const char *eq_in, const char *v1, const char *v2,
+                                double *out_a, double *out_b, double *out_rhs) {
+    char buf[192];
+    snprintf(buf, sizeof(buf), "%s", eq_in);
+    char *eq = strchr(buf, '=');
+    char *lhs = buf;
+    char *rhs = NULL;
+    if (eq) {
+        *eq = '\0';
+        rhs = trim_ascii_inplace(eq + 1);
+    }
+    lhs = trim_ascii_inplace(lhs);
+
+    g_sym_pool.count = 0;
+    g_sym_pool.err = 0;
+    SymParser pl = { lhs, &g_sym_pool, 0 };
+    int ast_l = sym_parse_expr(&pl);
+    sym_skip_ws(&pl);
+    if (g_sym_pool.err || *pl.p != '\0') return 0;
+
+    int ast_f = ast_l;
+    if (rhs && rhs[0] != '\0') {
+        SymParser pr = { rhs, &g_sym_pool, 0 };
+        int ast_r = sym_parse_expr(&pr);
+        sym_skip_ws(&pr);
+        if (g_sym_pool.err || *pr.p != '\0') return 0;
+        ast_f = sym_sub(&g_sym_pool, ast_l, ast_r);
+    }
+    if (g_sym_pool.err || ast_f < 0) return 0;
+
+    int e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0;
+    double c  = sym_eval_ast2(&g_sym_pool, ast_f, v1, 0.0, v2, 0.0, &e0);
+    double f1 = sym_eval_ast2(&g_sym_pool, ast_f, v1, 1.0, v2, 0.0, &e1);
+    double f2 = sym_eval_ast2(&g_sym_pool, ast_f, v1, 0.0, v2, 1.0, &e2);
+    double f3 = sym_eval_ast2(&g_sym_pool, ast_f, v1, 2.0, v2, 3.0, &e3);
+    double f4 = sym_eval_ast2(&g_sym_pool, ast_f, v1,-1.0, v2, 2.0, &e4);
+    if (e0 || e1 || e2 || e3 || e4) return 0;
+
+    double a = f1 - c;
+    double b = f2 - c;
+    if (fabs((2.0 * a + 3.0 * b + c) - f3) > 1e-6 ||
+        fabs((-1.0 * a + 2.0 * b + c) - f4) > 1e-6) {
+        return 0;
+    }
+    *out_a = a;
+    *out_b = b;
+    *out_rhs = -c;
+    return 1;
+}
+
+static int eval_solve_system_2x2(const char *eq1, const char *eq2,
+                                 const char *v1, const char *v2,
+                                 char *out_buf, size_t out_cap) {
+    double a1 = 0.0, b1 = 0.0, c1 = 0.0;
+    double a2 = 0.0, b2 = 0.0, c2 = 0.0;
+    if (!parse_linear_eq_2var(eq1, v1, v2, &a1, &b1, &c1) ||
+        !parse_linear_eq_2var(eq2, v1, v2, &a2, &b2, &c2)) {
+        snprintf(out_buf, out_cap, "system unsupported");
+        return 0;
+    }
+    double det = a1 * b2 - a2 * b1;
+    if (fabs(det) < 1e-11) {
+        double dx = c1 * b2 - c2 * b1;
+        double dy = a1 * c2 - a2 * c1;
+        snprintf(out_buf, out_cap, "%s",
+                 (fabs(dx) < 1e-9 && fabs(dy) < 1e-9) ? "infinite solutions" : "no solution");
+        return 1;
+    }
+    double x = (c1 * b2 - c2 * b1) / det;
+    double y = (a1 * c2 - a2 * c1) / det;
+    if (fabs(x) < 1e-10) x = 0.0;
+    if (fabs(y) < 1e-10) y = 0.0;
+    char xs[32], ys[32];
+    nspire_format_num(x, xs, sizeof(xs));
+    nspire_format_num(y, ys, sizeof(ys));
+    snprintf(out_buf, out_cap, "%s = %s, %s = %s", v1, xs, v2, ys);
+    return 1;
+}
+
+static void snap_limit_format(double v, char *out_buf, size_t out_cap) {
+    if (fabs(v) < 1e-5) {
+        snprintf(out_buf, out_cap, "0");
+        return;
+    }
+    double rv = round(v);
+    if (fabs(v - rv) < 1e-5) {
+        nspire_format_num(rv, out_buf, out_cap);
+        return;
+    }
+    for (int q = 2; q <= 12; q++) {
+        double pq = v * (double)q;
+        double rp = round(pq);
+        if (fabs(pq - rp) < 1e-5) {
+            nspire_format_num(rp / (double)q, out_buf, out_cap);
+            return;
+        }
+    }
+    nspire_format_num(v, out_buf, out_cap);
+}
+
+/* Probe one-sided limit: returns 1=finite, 2=+inf, 3=-inf, 0=divergent/err. */
+static int probe_one_side_limit(const char *expr_x, int mode_inf, double pt, double dir,
+                                double *out_val) {
+    static const double inf_pts[5] = {1e2, 1e3, 1e4, 1e5, 1e6};
+    static const double fin_hs[5]  = {1e-1, 1e-2, 1e-3, 1e-4, 1e-5};
+    double vals[5];
+    int ok[5];
+    for (int i = 0; i < 5; i++) {
+        double xv = mode_inf ? (dir * inf_pts[i]) : (pt + dir * fin_hs[i]);
+        int err = 0;
+        double v = nspire_eval_expr(expr_x, xv, 1, &err);
+        if (!err && isfinite(v)) {
+            vals[i] = v;
+            ok[i] = 1;
+        } else {
+            vals[i] = 0.0;
+            ok[i] = 0;
+        }
+    }
+    /* Check finite convergence across the last samples. */
+    if (ok[2] && ok[3] && ok[4]) {
+        double d1 = fabs(vals[3] - vals[2]);
+        double d2 = fabs(vals[4] - vals[3]);
+        double tol = 1e-4 * (1.0 + fabs(vals[4]));
+        if (d2 < tol && (d2 <= d1 + 1e-9 || d2 < 1e-7)) {
+            *out_val = vals[4];
+            return 1;
+        }
+        if (fabs(vals[4]) > 1e7 && fabs(vals[4]) > 5.0 * fabs(vals[2])) {
+            return (vals[4] > 0.0) ? 2 : 3;
+        }
+    }
+    if (ok[1] && ok[2] && ok[3]) {
+        double d1 = fabs(vals[2] - vals[1]);
+        double d2 = fabs(vals[3] - vals[2]);
+        double tol = 1e-4 * (1.0 + fabs(vals[3]));
+        if (d2 < tol && d2 <= d1 + 1e-9) {
+            *out_val = vals[3];
+            return 1;
+        }
+        if (fabs(vals[3]) > 1e6 && fabs(vals[3]) > 5.0 * fabs(vals[1])) {
+            return (vals[3] > 0.0) ? 2 : 3;
+        }
+    }
+    return 0;
+}
+
+static int eval_limit_cmd(const char *expr_in, const char *var, const char *pt_str,
+                          const char *dir_str, char *out_buf, size_t out_cap) {
+    char expr_x[256];
+    substitute_var_with_x(expr_in, var, expr_x, sizeof(expr_x));
+
+    char pbuf[64];
+    snprintf(pbuf, sizeof(pbuf), "%.63s", pt_str ? pt_str : "");
+    char *ps = trim_ascii_inplace(pbuf);
+
+    int is_pos_inf = (strcmp(ps, "inf") == 0 || strcmp(ps, "+inf") == 0 ||
+                      strcmp(ps, "oo") == 0 || strcmp(ps, "+oo") == 0 ||
+                      strcmp(ps, "infinity") == 0);
+    int is_neg_inf = (strcmp(ps, "-inf") == 0 || strcmp(ps, "-oo") == 0 ||
+                      strcmp(ps, "-infinity") == 0);
+
+    if (is_pos_inf || is_neg_inf) {
+        double val = 0.0;
+        int st = probe_one_side_limit(expr_x, 1, 0.0, is_neg_inf ? -1.0 : 1.0, &val);
+        if (st == 1) { snap_limit_format(val, out_buf, out_cap); return 1; }
+        if (st == 2) { snprintf(out_buf, out_cap, "inf"); return 1; }
+        if (st == 3) { snprintf(out_buf, out_cap, "-inf"); return 1; }
+        snprintf(out_buf, out_cap, "does not exist");
+        return 1;
+    }
+
+    int ep = 0;
+    double pt = nspire_eval_expr(ps, 0.0, 0, &ep);
+    if (ep || !isfinite(pt)) {
+        snprintf(out_buf, out_cap, "limit syntax err");
+        return 0;
+    }
+
+    int want_left = 1, want_right = 1;
+    if (dir_str && dir_str[0] != '\0') {
+        if (strcmp(dir_str, "+") == 0) want_left = 0;
+        else if (strcmp(dir_str, "-") == 0) want_right = 0;
+    }
+
+    double vL = 0.0, vR = 0.0;
+    int sL = want_left  ? probe_one_side_limit(expr_x, 0, pt, -1.0, &vL) : 0;
+    int sR = want_right ? probe_one_side_limit(expr_x, 0, pt,  1.0, &vR) : 0;
+
+    if (want_left && !want_right) {
+        if (sL == 1) { snap_limit_format(vL, out_buf, out_cap); return 1; }
+        if (sL == 2) { snprintf(out_buf, out_cap, "inf"); return 1; }
+        if (sL == 3) { snprintf(out_buf, out_cap, "-inf"); return 1; }
+        snprintf(out_buf, out_cap, "does not exist");
+        return 1;
+    }
+    if (want_right && !want_left) {
+        if (sR == 1) { snap_limit_format(vR, out_buf, out_cap); return 1; }
+        if (sR == 2) { snprintf(out_buf, out_cap, "inf"); return 1; }
+        if (sR == 3) { snprintf(out_buf, out_cap, "-inf"); return 1; }
+        snprintf(out_buf, out_cap, "does not exist");
+        return 1;
+    }
+
+    if (sL == 1 && sR == 1 && fabs(vL - vR) <= 1e-3 * (1.0 + fabs(vL))) {
+        snap_limit_format(0.5 * (vL + vR), out_buf, out_cap);
+        return 1;
+    }
+    if (sL == 2 && sR == 2) { snprintf(out_buf, out_cap, "inf"); return 1; }
+    if (sL == 3 && sR == 3) { snprintf(out_buf, out_cap, "-inf"); return 1; }
+    snprintf(out_buf, out_cap, "does not exist");
+    return 1;
+}
+
 static double simpson_integrate(const char *expr_x, double a, double b, int *err) {
     const int steps = 200; /* even number of subintervals */
     double h = (b - a) / (double)steps;
@@ -2053,6 +2901,70 @@ static double simpson_integrate(const char *expr_x, double a, double b, int *err
     return (h / 3.0) * sum;
 }
 
+/*
+ * Repair single-level parenthesis mismatches inside LLM-emitted two-argument
+ * CAS calls like `diff(ln(cos(x))), x)` or `diff(sin(x^2/cos(x), x)` right
+ * before the final `, <var>)`. No-op if parens are already balanced.
+ */
+static void repair_cas_cmd_parens(char *s, size_t cap) {
+    if (!s || cap == 0) return;
+    size_t slen = strlen(s);
+    const char *lp = strchr(s, '(');
+    if (!lp || lp == s || s[slen - 1] != ')') return;
+
+    int depth = 0, min_depth = 0;
+    for (const char *q = lp; *q != '\0'; q++) {
+        if (*q == '(') depth++;
+        else if (*q == ')') depth--;
+        if (depth < min_depth) min_depth = depth;
+    }
+    if (depth == 0 && min_depth >= 0) return;
+
+    size_t cmd_len = (size_t)(lp - s);
+    int is_two_arg = ident_eq_ci(s, cmd_len, "diff") || ident_eq_ci(s, cmd_len, "d") ||
+                     ident_eq_ci(s, cmd_len, "integrate") || ident_eq_ci(s, cmd_len, "int") ||
+                     ident_eq_ci(s, cmd_len, "solve") || ident_eq_ci(s, cmd_len, "limit") ||
+                     ident_eq_ci(s, cmd_len, "lim");
+    if (!is_two_arg) return;
+
+    char *comma = strrchr(s, ',');
+    if (!comma || comma <= lp) return;
+    /* Require a short variable/point suffix after the last comma. */
+    const char *after = comma + 1;
+    while (*after == ' ' || *after == '\t') after++;
+    size_t tail_len = (size_t)((s + slen - 1) - after);
+    if (tail_len == 0 || tail_len > 8) return;
+
+    char out[256];
+    if (depth > 0 && depth <= 3 && slen + (size_t)depth < cap && slen + (size_t)depth < sizeof(out)) {
+        /* Missing ')' before `, var)` */
+        size_t head = (size_t)(comma - s);
+        memcpy(out, s, head);
+        for (int i = 0; i < depth; i++) out[head + (size_t)i] = ')';
+        snprintf(out + head + (size_t)depth, sizeof(out) - head - (size_t)depth, "%s", comma);
+        snprintf(s, cap, "%s", out);
+    } else if (depth < 0 && depth >= -3) {
+        /* Extra ')' immediately before `, var)` */
+        int to_drop = -depth;
+        size_t head = (size_t)(comma - s);
+        while (head > (size_t)(lp - s) + 1 && to_drop > 0) {
+            if (s[head - 1] == ')') {
+                head--;
+                to_drop--;
+            } else if (s[head - 1] == ' ' || s[head - 1] == '\t') {
+                head--;
+            } else {
+                break;
+            }
+        }
+        if (to_drop == 0 && head < sizeof(out)) {
+            memcpy(out, s, head);
+            snprintf(out + head, sizeof(out) - head, "%s", comma);
+            snprintf(s, cap, "%s", out);
+        }
+    }
+}
+
 static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap) {
     char buf[256];
     snprintf(buf, sizeof(buf), "%s", expr_in ? expr_in : "");
@@ -2061,6 +2973,7 @@ static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap)
         snprintf(out_buf, out_cap, "CAS empty");
         return 0;
     }
+    repair_cas_cmd_parens(s, sizeof(buf));
 
     /* Check top-level call `cmd(args...)` where ')' is the final character and balanced. */
     const char *lp = strchr(s, '(');
@@ -2094,8 +3007,46 @@ static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap)
             int argc = split_top_args(inner, args, 4);
 
             if (ident_eq_ci(s, cmd_len, "solve") && argc >= 1) {
+                char eq_arg[192];
+                snprintf(eq_arg, sizeof(eq_arg), "%s", args[0]);
+                size_t elen = strlen(eq_arg);
+                size_t sep_pos = 0, sep_len = 0;
+                if (elen >= 2 && eq_arg[0] == '{' && eq_arg[elen - 1] == '}') {
+                    strip_braces_inplace(eq_arg);
+                    char eqs[4][192];
+                    int neq = split_top_args(eq_arg, eqs, 4);
+                    if (neq >= 2) {
+                        char v1[32] = "x", v2[32] = "y";
+                        if (argc >= 2 && args[1][0] != '\0') {
+                            char varg[192];
+                            snprintf(varg, sizeof(varg), "%s", args[1]);
+                            strip_braces_inplace(varg);
+                            char vs[4][192];
+                            int nv = split_top_args(varg, vs, 4);
+                            if (nv >= 1 && vs[0][0] != '\0') snprintf(v1, sizeof(v1), "%.31s", vs[0]);
+                            if (nv >= 2 && vs[1][0] != '\0') snprintf(v2, sizeof(v2), "%.31s", vs[1]);
+                            else if (argc >= 3 && args[2][0] != '\0') snprintf(v2, sizeof(v2), "%.31s", args[2]);
+                        }
+                        return eval_solve_system_2x2(eqs[0], eqs[1], v1, v2, out_buf, out_cap);
+                    }
+                } else if (find_and_sep_ci(eq_arg, &sep_pos, &sep_len)) {
+                    char eq1[192], eq2[192];
+                    size_t l1 = (sep_pos < sizeof(eq1) - 1) ? sep_pos : (sizeof(eq1) - 1);
+                    memcpy(eq1, eq_arg, l1);
+                    eq1[l1] = '\0';
+                    snprintf(eq2, sizeof(eq2), "%s", eq_arg + sep_pos + sep_len);
+                    char *e1t = trim_ascii_inplace(eq1);
+                    char *e2t = trim_ascii_inplace(eq2);
+                    const char *v1 = (argc >= 2 && args[1][0] != '\0') ? args[1] : "x";
+                    const char *v2 = (argc >= 3 && args[2][0] != '\0') ? args[2] : "y";
+                    return eval_solve_system_2x2(e1t, e2t, v1, v2, out_buf, out_cap);
+                }
                 const char *var = (argc >= 2 && args[1][0] != '\0') ? args[1] : "x";
                 return eval_solve_cmd(args[0], var, out_buf, out_cap);
+            }
+            if ((ident_eq_ci(s, cmd_len, "limit") || ident_eq_ci(s, cmd_len, "lim")) && argc >= 3) {
+                const char *dir = (argc >= 4 && args[3][0] != '\0') ? args[3] : NULL;
+                return eval_limit_cmd(args[0], args[1], args[2], dir, out_buf, out_cap);
             }
             if ((ident_eq_ci(s, cmd_len, "diff") || ident_eq_ci(s, cmd_len, "d")) && argc >= 1) {
                 const char *var = (argc >= 2 && args[1][0] != '\0') ? args[1] : "x";
@@ -2109,6 +3060,11 @@ static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap)
                     return 0;
                 }
                 int d_ast = sym_diff(&g_sym_pool, ast, var);
+                if (g_sym_pool.err || d_ast < 0) {
+                    snprintf(out_buf, out_cap, "diff unsupported");
+                    return 0;
+                }
+                d_ast = sym_simplify(&g_sym_pool, d_ast);
                 if (g_sym_pool.err || d_ast < 0) {
                     snprintf(out_buf, out_cap, "diff unsupported");
                     return 0;
@@ -2166,6 +3122,11 @@ static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap)
                     return 0;
                 }
                 int i_ast = sym_integrate(&g_sym_pool, ast, var);
+                if (g_sym_pool.err || i_ast < 0) {
+                    snprintf(out_buf, out_cap, "int unsupported");
+                    return 0;
+                }
+                i_ast = sym_simplify(&g_sym_pool, i_ast);
                 if (g_sym_pool.err || i_ast < 0) {
                     snprintf(out_buf, out_cap, "int unsupported");
                     return 0;
@@ -2255,13 +3216,116 @@ static int cas_eval_embedded(const char *expr_in, char *out_buf, size_t out_cap)
 }
 
 /* =========================================================================
+ * TI-Nspire OS CAS Syntax Translator (Pure C, Host-Testable)
+ * ========================================================================= */
+
+static void cas_buf_append(char *dst, size_t cap, size_t *pos, const char *s) {
+    if (!dst || cap == 0 || !s) return;
+    while (*s != '\0' && *pos + 1 < cap) {
+        dst[(*pos)++] = *s++;
+    }
+    dst[*pos] = '\0';
+}
+
+void cas_translate_to_ti_syntax(const char *expr, char *out_buf, size_t out_cap,
+                                int use_unicode_ops) {
+    if (!out_buf || out_cap == 0) return;
+    out_buf[0] = '\0';
+    if (!expr) return;
+
+    size_t pos = 0;
+    for (size_t i = 0; expr[i] != '\0' && pos + 1 < out_cap; ) {
+        unsigned char c = (unsigned char)expr[i];
+        int prev_is_id = (i > 0) && (isalnum((unsigned char)expr[i - 1]) || expr[i - 1] == '_');
+        if (!prev_is_id && (isalpha(c) || c == '_')) {
+            size_t j = i;
+            while (isalnum((unsigned char)expr[j]) || expr[j] == '_') j++;
+            size_t len = j - i;
+
+            size_t k = j;
+            while (expr[k] == ' ' || expr[k] == '\t') k++;
+            int next_is_lparen = (expr[k] == '(');
+
+            if (next_is_lparen &&
+                (ident_eq_ci(expr + i, len, "integrate") || ident_eq_ci(expr + i, len, "int"))) {
+                cas_buf_append(out_buf, out_cap, &pos, use_unicode_ops ? "\xE2\x88\xAB" : "integral");
+                i = j;
+                continue;
+            }
+            if (next_is_lparen &&
+                (ident_eq_ci(expr + i, len, "diff") || ident_eq_ci(expr + i, len, "d"))) {
+                cas_buf_append(out_buf, out_cap, &pos,
+                               use_unicode_ops ? "\xF0\x9D\x91\x91" : "derivative");
+                i = j;
+                continue;
+            }
+            if (next_is_lparen && ident_eq_ci(expr + i, len, "lim")) {
+                cas_buf_append(out_buf, out_cap, &pos, "limit");
+                i = j;
+                continue;
+            }
+            if (!next_is_lparen && ident_eq_ci(expr + i, len, "pi")) {
+                cas_buf_append(out_buf, out_cap, &pos, "\xCF\x80");
+                i = j;
+                continue;
+            }
+            if (!next_is_lparen && ident_eq_ci(expr + i, len, "inf")) {
+                cas_buf_append(out_buf, out_cap, &pos, "\xE2\x88\x9E");
+                i = j;
+                continue;
+            }
+            for (size_t t = i; t < j && pos + 1 < out_cap; t++) {
+                out_buf[pos++] = expr[t];
+            }
+            out_buf[pos] = '\0';
+            i = j;
+        } else {
+            out_buf[pos++] = (char)c;
+            out_buf[pos] = '\0';
+            i++;
+        }
+    }
+}
+
+/* =========================================================================
  * Tier 1: TI-Nspire OS Lua CAS Syscall Bridge (when active Lua state exists)
  * ========================================================================= */
 
 #if !defined(NSPIRE_HOST_TEST)
+static lua_State *g_cas_lua_state = NULL;
+static int        g_cas_lua_fn_idx = 0;
+static int        g_cas_has_intmask = 0;
+static int        g_cas_saved_intmask = 0;
+static char       g_cas_probe_info[48] = "";
+static char       g_cas_backend_label[80] = "TI-OS Lua CAS";
+
+void cas_set_lua_state(void *lua_state_ptr, int fn_stack_idx,
+                       int has_intmask, int saved_intmask,
+                       const char *probe_info) {
+    g_cas_lua_state = (lua_State *)lua_state_ptr;
+    g_cas_lua_fn_idx = (lua_state_ptr != NULL && fn_stack_idx > 0) ? fn_stack_idx : 0;
+    g_cas_has_intmask = has_intmask ? 1 : 0;
+    g_cas_saved_intmask = saved_intmask;
+    if (probe_info && probe_info[0] != '\0') {
+        snprintf(g_cas_probe_info, sizeof(g_cas_probe_info), "%.47s", probe_info);
+    } else {
+        g_cas_probe_info[0] = '\0';
+    }
+}
+
+static lua_State *cas_active_lua_state(void) {
+    if (g_cas_lua_state != NULL) {
+        return g_cas_lua_state;
+    }
+    if (nl_hassyscall(nl_lua_getstate)) {
+        return nl_lua_getstate();
+    }
+    return NULL;
+}
+
 static void sanitize_ti_math_utf8(const char *src, char *dst, size_t cap) {
     size_t j = 0;
-    for (size_t i = 0; src[i] != '\0' && j + 4 < cap; ) {
+    for (size_t i = 0; src[i] != '\0' && j + 6 < cap; ) {
         unsigned char c0 = (unsigned char)src[i];
         if (c0 < 0x80u) {
             if (c0 >= 0x20u && c0 <= 0x7Eu) {
@@ -2271,11 +3335,14 @@ static void sanitize_ti_math_utf8(const char *src, char *dst, size_t cap) {
         } else if ((c0 & 0xE0u) == 0xC0u && src[i + 1] != '\0') {
             unsigned char c1 = (unsigned char)src[i + 1];
             uint32_t cp = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(c1 & 0x3Fu);
-            if (cp == 0x00B2u) { dst[j++] = '^'; dst[j++] = '2'; }
+            if (cp == 0x00B0u) { memcpy(dst + j, " deg", 4); j += 4; }
+            else if (cp == 0x00B1u) { dst[j++] = '+'; dst[j++] = '/'; dst[j++] = '-'; }
+            else if (cp == 0x00B2u) { dst[j++] = '^'; dst[j++] = '2'; }
             else if (cp == 0x00B3u) { dst[j++] = '^'; dst[j++] = '3'; }
             else if (cp == 0x00B7u) { dst[j++] = '*'; }
             else if (cp == 0x00D7u) { dst[j++] = '*'; }
             else if (cp == 0x00F7u) { dst[j++] = '/'; }
+            else if (cp == 0x03B8u) { memcpy(dst + j, "theta", 5); j += 5; }
             else if (cp == 0x03C0u) { dst[j++] = 'p'; dst[j++] = 'i'; }
             i += 2;
         } else if ((c0 & 0xF0u) == 0xE0u && src[i + 1] != '\0' && src[i + 2] != '\0') {
@@ -2284,9 +3351,15 @@ static void sanitize_ti_math_utf8(const char *src, char *dst, size_t cap) {
             uint32_t cp = ((uint32_t)(c0 & 0x0Fu) << 12) |
                           ((uint32_t)(c1 & 0x3Fu) << 6) |
                           (uint32_t)(c2 & 0x3Fu);
-            if (cp == 0x2212u) { dst[j++] = '-'; }
+            if (cp == 0x2013u || cp == 0x2014u) { dst[j++] = '-'; }
+            else if (cp == 0x2032u) { dst[j++] = '\''; }
+            else if (cp == 0x2147u) { dst[j++] = 'e'; }
+            else if (cp == 0x2148u) { dst[j++] = 'i'; }
+            else if (cp == 0x2212u) { dst[j++] = '-'; }
             else if (cp == 0x221Au) { memcpy(dst + j, "sqrt", 4); j += 4; }
             else if (cp == 0x221Eu) { memcpy(dst + j, "inf", 3); j += 3; }
+            else if (cp == 0x2223u) { dst[j++] = '|'; }
+            else if (cp == 0x222Bu) { memcpy(dst + j, "int ", 4); j += 4; }
             else if (cp == 0x2264u) { dst[j++] = '<'; dst[j++] = '='; }
             else if (cp == 0x2265u) { dst[j++] = '>'; dst[j++] = '='; }
             else if (cp == 0x2260u) { dst[j++] = '!'; dst[j++] = '='; }
@@ -2308,22 +3381,44 @@ static void sanitize_ti_math_utf8(const char *src, char *dst, size_t cap) {
         }
     }
     dst[j] = '\0';
+
+    /* Strip surrounding whitespace and outer double quotes from string(...) output. */
+    char *t = trim_ascii_inplace(dst);
+    size_t len = strlen(t);
+    if (len >= 2 && t[0] == '"' && t[len - 1] == '"') {
+        t[len - 1] = '\0';
+        t = trim_ascii_inplace(t + 1);
+    }
+    if (t != dst) {
+        memmove(dst, t, strlen(t) + 1);
+    }
 }
 
 static int try_ti_lua_eval_one(lua_State *L, const char *query, char *out_buf, size_t out_cap) {
     int top = lua_gettop(L);
-    lua_getfield(L, LUA_GLOBALSINDEX, "math");
-    if (lua_type(L, -1) != LUA_TTABLE) {
-        lua_settop(L, top);
-        return 0;
-    }
-    lua_getfield(L, -1, "evalStr");
-    if (lua_type(L, -1) != LUA_TFUNCTION) {
-        lua_settop(L, top);
-        return 0;
+    if (g_cas_lua_fn_idx > 0 && lua_type(L, g_cas_lua_fn_idx) == LUA_TFUNCTION) {
+        lua_pushvalue(L, g_cas_lua_fn_idx);
+    } else {
+        lua_getfield(L, LUA_GLOBALSINDEX, "math");
+        if (lua_type(L, -1) != LUA_TTABLE) {
+            lua_settop(L, top);
+            return 0;
+        }
+        lua_getfield(L, -1, "evalStr");
+        if (lua_type(L, -1) != LUA_TFUNCTION) {
+            lua_settop(L, top);
+            return 0;
+        }
     }
     lua_pushstring(L, query);
-    if (lua_pcall(L, 1, 2, 0) != 0) {
+    if (g_cas_has_intmask) {
+        TCT_Local_Control_Interrupts(g_cas_saved_intmask);
+    }
+    int pcall_rc = lua_pcall(L, 1, 2, 0);
+    if (g_cas_has_intmask) {
+        TCT_Local_Control_Interrupts(-1);
+    }
+    if (pcall_rc != 0) {
         lua_settop(L, top);
         return 0;
     }
@@ -2339,32 +3434,56 @@ static int try_ti_lua_eval_one(lua_State *L, const char *query, char *out_buf, s
     sanitize_ti_math_utf8(raw, out_buf, out_cap);
     lua_settop(L, top);
     if (out_buf[0] == '\0' || strncmp(out_buf, "Error", 5) == 0 ||
-        strncmp(out_buf, "undef", 5) == 0) {
+        strncmp(out_buf, "undef", 5) == 0 || strcmp(out_buf, "false") == 0 ||
+        strcmp(out_buf, "nil") == 0 || strncmp(out_buf, "???", 3) == 0) {
         return 0;
+    }
+    if (strncmp(out_buf, "int ", 4) == 0 || strncmp(out_buf, "integral(", 9) == 0) {
+        snprintf(out_buf, out_cap, "no elementary form (TI-CAS)");
     }
     return 1;
 }
 
 static int try_ti_lua_cas(const char *expr, char *out_buf, size_t out_cap) {
-    if (!nl_hassyscall(nl_lua_getstate)) {
-        return 0;
-    }
-    lua_State *L = nl_lua_getstate();
+    lua_State *L = cas_active_lua_state();
     if (!L || !expr || expr[0] == '\0') {
         return 0;
     }
-    char wrapped[320];
-    snprintf(wrapped, sizeof(wrapped), "string(%s)", expr);
-    if (try_ti_lua_eval_one(L, wrapped, out_buf, out_cap)) {
+    char ti_uni[320];
+    cas_translate_to_ti_syntax(expr, ti_uni, sizeof(ti_uni), 1);
+    if (try_ti_lua_eval_one(L, ti_uni, out_buf, out_cap)) {
         return 1;
     }
-    return try_ti_lua_eval_one(L, expr, out_buf, out_cap);
+    char ti_eng[320];
+    cas_translate_to_ti_syntax(expr, ti_eng, sizeof(ti_eng), 0);
+    if (strcmp(ti_eng, ti_uni) != 0 &&
+        try_ti_lua_eval_one(L, ti_eng, out_buf, out_cap)) {
+        return 1;
+    }
+    char wrapped[360];
+    snprintf(wrapped, sizeof(wrapped), "string(%s)", ti_uni);
+    return try_ti_lua_eval_one(L, wrapped, out_buf, out_cap);
+}
+#else
+void cas_set_lua_state(void *lua_state_ptr, int fn_stack_idx,
+                       int has_intmask, int saved_intmask,
+                       const char *probe_info) {
+    (void)lua_state_ptr;
+    (void)fn_stack_idx;
+    (void)has_intmask;
+    (void)saved_intmask;
+    (void)probe_info;
 }
 #endif
 
 const char *cas_backend_name(void) {
 #if !defined(NSPIRE_HOST_TEST)
-    if (nl_hassyscall(nl_lua_getstate) && nl_lua_getstate() != NULL) {
+    if (cas_active_lua_state() != NULL) {
+        if (g_cas_probe_info[0] != '\0') {
+            snprintf(g_cas_backend_label, sizeof(g_cas_backend_label),
+                     "TI-OS Lua CAS (%s)", g_cas_probe_info);
+            return g_cas_backend_label;
+        }
         return "TI-OS Lua CAS";
     }
 #endif

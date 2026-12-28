@@ -5,49 +5,63 @@
 #include <stdint.h>
 
 /* =========================================================================
- * nAI v2.2 — Native TI-Nspire 320x240 RGB565 Framebuffer UI Specification
+ * nAI v2.3 — Native TI-Nspire 320x240 RGB565 Notebook UI Specification
+ * Adapted from heydamir/unslop (CC BY 4.0) — Graphite + Instrument Teal
  * ========================================================================= */
 
 #define LCD_W            320
 #define LCD_H            240
-#define HEADER_H         20
+#define HEADER_H         24
 #define INPUT_H          24
-#define CHAT_TOP         20
+#define CHAT_TOP         24
 #define CHAT_BOTTOM      216
-#define BUBBLE_RADIUS    4
+#define BUBBLE_RADIUS    3
 #define BUBBLE_PAD_X     6
-#define BUBBLE_PAD_Y     5
-#define FONT_CELL_W      6  /* 5x7 bitmap glyph */
+#define BUBBLE_PAD_Y     4
+#define FONT_CELL_W      6  /* 5x7 monospace cell for math/meta/keycaps */
 #define FONT_LINE_H      10
-#define LAYOUT_STAGGERED 1  /* 1=staggered (78%/90%), 0=full-width */
+#define LAYOUT_STAGGERED 0  /* 0=full-width notebook flow */
 
-/* Active Theme: Dark Slate (RGB565) */
-#define COL_BG              0x0882
-#define COL_HEADER_BG       0x10C4
-#define COL_HEADER_BORDER   0x31A7
-#define COL_HEADER_TEXT     0xF7BF
-#define COL_BADGE_BG        0x1B7D
-#define COL_BADGE_TEXT      0xFFFF
-#define COL_USER_BG         0x19CB
-#define COL_USER_BORDER     0x3C5F
-#define COL_USER_TEXT       0xF7BF
-#define COL_AI_BG           0x10C4
-#define COL_AI_BORDER       0x31A7
-#define COL_AI_TEXT         0xE77E
-#define COL_PILL_BG         0x3940
-#define COL_PILL_BORDER     0xD4C4
-#define COL_PILL_TEXT       0xFEEF
-#define COL_CAS_PILL_BG     0x0266
-#define COL_CAS_PILL_BORDER 0x07D9
-#define COL_CAS_PILL_TEXT   0xBFFF
+/* Approved Palette: Graphite + Instrument Teal (RGB565) */
+#define COL_CHROME          0x0862
+#define COL_BG              0x10A2
+#define COL_CARD            0x18C3
+#define COL_RAISED          0x2104
+#define COL_HAIRLINE        0x2125
+#define COL_TEXT            0xEF7D
+#define COL_TEXT_SEC        0xA514
+#define COL_TEXT_MUTED      0x8431
+#define COL_ACCENT          0x2EB7
+#define COL_ACCENT_BG       0x1124
+#define COL_OK              0x4E11
+
+/* Semantic Aliases */
+#define COL_HEADER_BG       COL_CHROME
+#define COL_HEADER_BORDER   COL_HAIRLINE
+#define COL_HEADER_TEXT     COL_TEXT
+#define COL_BADGE_BG        COL_RAISED
+#define COL_BADGE_TEXT      COL_TEXT_MUTED
+#define COL_USER_BG         COL_CARD
+#define COL_USER_BORDER     COL_HAIRLINE
+#define COL_USER_TEXT       COL_TEXT
+#define COL_AI_BG           COL_BG
+#define COL_AI_BORDER       COL_HAIRLINE
+#define COL_AI_TEXT         COL_TEXT_SEC
+#define COL_PILL_BG         COL_RAISED
+#define COL_PILL_BORDER     COL_HAIRLINE
+#define COL_PILL_TEXT       COL_TEXT
+#define COL_CAS_PILL_BG     COL_ACCENT_BG
+#define COL_CAS_PILL_BORDER COL_ACCENT
+#define COL_CAS_PILL_TEXT   COL_ACCENT
 #define COL_PLOT_GRID       0x18E4
-#define COL_PLOT_AXIS       0x4A69
-#define COL_PLOT_CURVE      0x277D
-#define COL_DRAWER_BG       0x0862
-#define COL_DRAWER_BORDER   0x49C2
-#define COL_DRAWER_TEXT     0xE588
-#define COL_INPUT_BG        0x10C4
-#define COL_CURSOR          0x5D3F
+#define COL_PLOT_AXIS       0x31A7
+#define COL_PLOT_CURVE      COL_ACCENT
+#define COL_PLOT_CURVE2     COL_TEXT_SEC
+#define COL_DRAWER_BG       COL_CARD
+#define COL_DRAWER_BORDER   COL_HAIRLINE
+#define COL_DRAWER_TEXT     COL_TEXT_MUTED
+#define COL_INPUT_BG        COL_CHROME
+#define COL_CURSOR          COL_ACCENT
 
 /* =========================================================================
  * Chat State & Inline <calc> Pill Markers
@@ -109,15 +123,18 @@ typedef struct {
     int  is_cas; /* 0 = C numerical calc pill, 1 = cyan CAS symbolic pill */
 } UICalcEntry;
 
-/* Sampled 150x76 curve payload rendered inside an AI bubble for <plot>expr</plot>. */
+/* Sampled 150x76 curve payload rendered inside an AI bubble for <plot>expr[; expr2]</plot>. */
 typedef struct {
     int    active;
     char   expr[72];
+    int    has_expr2;
+    char   expr2[72];
     double xmin;
     double xmax;
     double ymin;
     double ymax;
-    int8_t py[UI_PLOT_W]; /* -1 when invalid/asymptote, else [0..UI_PLOT_H-1] */
+    int8_t py[UI_PLOT_W];  /* -1 when invalid/asymptote, else [0..UI_PLOT_H-1] */
+    int8_t py2[UI_PLOT_W]; /* optional 2nd curve (amber COL_PLOT_CURVE2) */
 } UIPlotEntry;
 
 /* Single user or assistant chat bubble with inline calc/CAS pills and optional plot. */
@@ -133,6 +150,14 @@ typedef struct {
     int         utf8_len;
 } UIMsg;
 
+/* Persistent top-level workspace tabs (Chat | Plot | Notes | Tools). */
+typedef enum {
+    UI_TAB_CHAT  = 0,
+    UI_TAB_PLOT  = 1,
+    UI_TAB_NOTES = 2,
+    UI_TAB_TOOLS = 3
+} UITab;
+
 /* High-level user actions returned by ui_poll_input() and menu selection. */
 typedef enum {
     UI_ACT_NONE = 0,
@@ -141,13 +166,21 @@ typedef enum {
     UI_ACT_CLEAR = 3,
     UI_ACT_DEMO = 4,
     UI_ACT_QUIT = 5,
-    UI_ACT_EXPORT = 6
+    UI_ACT_EXPORT = 6,
+    UI_ACT_VIEW_NOTES = 7,
+    UI_ACT_LOAD_SESSION = 8,
+    UI_ACT_BENCH = 9
 } UIAction;
 
-/* Full-screen interactive 320x240 <plot> viewer with trace cursor and zoom/pan. */
+/* Full-screen interactive 320x240 <plot> viewer with trace cursor, pan, zoom & f'(x) overlay. */
 typedef struct {
     int    active;
     char   expr[72];
+    int    has_expr2;
+    char   expr2[72];
+    int    deriv_overlay;
+    char   deriv_expr[72];
+    int    deriv_is_sym;
     double xmin;
     double xmax;
     double ymin;
@@ -158,9 +191,22 @@ typedef struct {
     double trace_x;
     double trace_y;
     int    trace_valid;
+    double trace_y2;
+    int    trace_y2_valid;
+    double trace_dy;
+    int    trace_dy_valid;
     int    near_root;
     double root_x;
 } UIPlotViewer;
+
+/* Full-screen scrollable 320x240 plain-text viewer for saved nAI_notes.txt.tns. */
+typedef struct {
+    int         active;
+    const char *text;        /* points to static buffer in main.c (zero extra RAM) */
+    char        title[48];
+    int         scroll_line;
+    int         total_lines;
+} UINotesViewer;
 
 /* Scratchpad-style popup grid overlays triggered by trig, pi, Ctrl+=, or Book/Catalog. */
 typedef enum {
@@ -196,9 +242,16 @@ typedef struct {
     int          last_gen_tokens;
     uint32_t     last_gen_ms;
     uint32_t     frame_count;
-    UIPlotViewer plot_view;
-    char         toast_text[96];
-    int          toast_frames;
+    int      active_tab;
+    int      tools_sel;
+    char     hw_info[64];
+    UIPlotViewer  plot_view;
+    UINotesViewer notes_view;
+    char          toast_text[96];
+    int           toast_frames;
+    int           focus_msg_idx;
+    int           reply_msg_idx;
+    int           reply_cell_num;
 } UIState;
 
 /* Initialize RGB565 framebuffer state and switch LCD hardware via libndls. */
@@ -211,10 +264,16 @@ void ui_draw_splash(UIState *ui, const char *title,
 
 /* Set top-bar language/model tier badge (e.g., "EN 37M") and menu language flag. */
 void ui_set_lang(UIState *ui, const char *badge, int is_fr);
-/* Update right-aligned top-bar status readout (e.g., "RAM 19.3M" or "1.60 tok/s"). */
+/* Update right-aligned top-bar status readout (e.g., "19.3M" or "1.60 tok/s"). */
 void ui_set_status(UIState *ui, const char *status);
+/* Set compact hardware status string shown at the bottom of the Tools tab. */
+void ui_set_hw_info(UIState *ui, const char *info);
+/* Switch active workspace tab (`UI_TAB_*`), syncing plot/notes view state. */
+void ui_set_tab(UIState *ui, UITab tab, UIAction *out_act);
 /* Clear all chat bubbles and reset scroll offset to top. */
 void ui_clear_msgs(UIState *ui);
+/* Clear any active reply focus/pin so the next submission is a fresh standalone turn. */
+void ui_clear_reply_pin(UIState *ui);
 /* Append a new user (is_ai=0) or assistant (is_ai=1) bubble, evicting oldest if full. */
 int  ui_add_msg(UIState *ui, int is_ai, const char *text);
 /* Append printable ASCII / UTF-8 glyphs onto message `idx`. */
@@ -233,16 +292,28 @@ void ui_msg_add_cas(UIState *ui, int idx, const char *expr, const char *result);
 int  ui_can_plot(const char *spec);
 /* Sample and attach an inline `<plot>` graph (`"expr"` or `"expr, xmin, xmax"`). Returns 1 on success. */
 int  ui_msg_set_plot(UIState *ui, int idx, const char *spec);
-/* Open full-screen interactive 320x240 plot viewer with trace cursor and zoom. */
+/* Open full-screen interactive 320x240 plot viewer (supports optional 2nd curve). */
 int  ui_open_plot_viewer(UIState *ui, const char *expr, double xmin, double xmax);
+int  ui_open_plot_viewer2(UIState *ui, const char *expr1, const char *expr2,
+                          double xmin, double xmax);
 /* Move full-screen plot trace cursor to pixel X (`0..LCD_W-1`) and evaluate (x, y). */
 void ui_plot_viewer_trace(UIState *ui, int cursor_px);
 /* Zoom full-screen plot around trace cursor (`factor < 1` zooms in, `> 1` zooms out). */
 void ui_plot_viewer_zoom(UIState *ui, double factor);
+/* Pan full-screen plot X viewport by `frac * (xmax - xmin)` without changing zoom. */
+void ui_plot_viewer_pan(UIState *ui, double frac);
+/* Toggle live derivative overlay `y' = f'(x)` (symbolic CAS diff with numeric fallback). */
+void ui_plot_viewer_toggle_deriv(UIState *ui);
 /* Close the full-screen plot viewer and return to chat view. */
 void ui_plot_viewer_close(UIState *ui);
 /* Open the most recent `<plot>` bubble currently visible (or latest in chat). */
 int  ui_open_latest_plot(UIState *ui);
+/* Open full-screen scrollable Notes reader referencing a static text buffer. */
+void ui_open_notes_viewer(UIState *ui, const char *title, const char *text);
+/* Scroll full-screen Notes reader by `delta_lines` (negative=up, positive=down). */
+void ui_notes_viewer_scroll(UIState *ui, int delta_lines);
+/* Close full-screen Notes reader and return to chat view. */
+void ui_notes_viewer_close(UIState *ui);
 /* Display a brief confirmation toast banner above the input bar. */
 void ui_show_toast(UIState *ui, const char *msg);
 
